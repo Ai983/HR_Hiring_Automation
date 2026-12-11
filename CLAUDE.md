@@ -12,7 +12,9 @@ short version plus the walk-in assessment system, which was built on
 - **React 18 + Vite 5**, plain JSX. No TypeScript, no router, no test runner, no
   component library, no Tailwind. Styling is one global stylesheet plus inline
   `style={{}}`, and scoped CSS files for the standalone portals.
-- **Supabase** (hub project `tpfvnerrjhqwipyonngf`). All app tables live in the
+- **Supabase**: the Hub, **self-hosted at `https://api.hagerstone.com` since
+  11 Dec 2026**. The old Cloud project `tpfvnerrjhqwipyonngf` is a backup only,
+  and the Supabase MCP and CLI point at that backup (see "Commands" below). All app tables live in the
   **`hr` schema** — `src/supabaseClient.js` sets `{ db: { schema: "hr" } }`, so
   `supabase.from("applicants")` means `hr.applicants`.
   **Keep `@supabase/supabase-js` on a current 2.x** (bumped 2.99.1 → 2.118.0 on
@@ -490,6 +492,22 @@ npm install
 npm run dev     # localhost:5173/ , /attend.html , /test.html
 npm run build   # must pass before pushing
 ```
+
+> **Since 11 Dec 2026 the Hub runs on our own server (`https://api.hagerstone.com`).**
+> Everything below about the Supabase dashboard, MCP `apply_migration` /
+> `deploy_edge_function` and `npx supabase functions deploy` now reaches the
+> **old Cloud project, which is a backup only**. Users never see changes made
+> there. Use these instead (full steps:
+> `C:\Users\SE\Desktop\Unified System\vps-migration\AFTER-THE-MOVE.md`):
+> - **Migration:** `scp -O` the .sql file to the server, then run it there with
+>   `psql "$NEW_DB_URL" -v ON_ERROR_STOP=1 -1 -f file.sql`, then run
+>   `NOTIFY pgrst, 'reload schema';`.
+> - **Edge function (e.g. `assessment`):** `scp -O -r supabase/functions/assessment supabase/functions/_shared hsadmin@200.97.181.59:/opt/supabase/volumes/functions/`
+>   then on the server `cd /opt/supabase && docker compose restart functions`.
+>   This deploys from disk byte-exact, and `../_shared` imports work as in the repo,
+>   so both problems described below go away.
+>
+> The rest of this section describes the Cloud era.
 
 Applying a migration: the Supabase dashboard SQL editor, or the Supabase MCP
 `apply_migration`. The local CLI is **not** authenticated (`npx supabase` will ask
