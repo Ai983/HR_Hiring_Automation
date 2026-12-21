@@ -12,7 +12,7 @@ const env = (typeof import.meta !== "undefined" && import.meta.env) || {};
 
 // PlumbLine gateway. SESSION_ID = the connected WhatsApp session ("phoneId");
 // the "product" path segment is accepted but ignored by the gateway.
-const GATEWAY_URL = (env.VITE_WA_GATEWAY_URL || "https://wa-gateway-production-26c1.up.railway.app").replace(/\/+$/, "");
+const GATEWAY_URL = (env.VITE_WA_GATEWAY_URL || "https://wa.hagerstone.com").replace(/\/+$/, "");
 const GATEWAY_KEY = env.VITE_WA_GATEWAY_KEY || "dbd7cee5c62d54e2738b9e4c1485b91c0c02d40f4946a025f1cca6a8e17abdfd";
 const SESSION_ID  = env.VITE_WA_SESSION_ID || "hagerstone-biz";
 
