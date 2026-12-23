@@ -96,12 +96,13 @@ export async function fetchLive({ staleMinutes = 30 } = {}) {
 // ─── LATEST: last-known ping per tracked employee within horizon (team map) ──
 
 export async function fetchLatest({ horizonDays = 7, staleMinutes = 15 } = {}) {
-  const since = new Date(Date.now() - horizonDays * 86400 * 1000).toISOString();
+  // The database returns one row per person (hr.location_latest, see
+  // supabase/location-latest.sql). Downloading every row and picking the newest
+  // here stops working once there are more than 1000 rows in the window, because
+  // the API never returns more than 1000 rows per request.
   const { data, error } = await supabase
-    .from("location_tracking")
+    .rpc("location_latest", { p_days: horizonDays, p_with_position: true })
     .select("*, employees ( employee_code, full_name, department, designation, track_location )")
-    .gte("captured_at", since)
-    .not("latitude", "is", null)
     .order("captured_at", { ascending: false });
   if (error) throw error;
 
@@ -189,7 +190,9 @@ export async function fetchTimeline({ employeeId, date }) {
 // Employees to offer in the timeline picker: tracked field staff PLUS anyone
 // who has any recorded location point (e.g. from a punch).
 export async function fetchTrackedEmployees() {
-  const { data: pinged } = await supabase.from("location_tracking").select("employee_id");
+  // One row per person from the database (see fetchLatest): a plain read of the
+  // table is cut off at 1000 rows and would miss people.
+  const { data: pinged } = await supabase.rpc("location_latest", { p_days: 90, p_with_position: false }).select("employee_id");
   const ids = [...new Set((pinged || []).map((r) => r.employee_id))];
   const orFilter = ids.length ? `track_location.eq.true,id.in.(${ids.join(",")})` : "track_location.eq.true";
   const { data, error } = await supabase
