@@ -108,7 +108,7 @@ function HrSettingsModal({ emp, onSaved, onClose }) {
                 <div style={{ fontSize: 11, color: "#8a7e72", marginTop: 2 }}>
                   On for everyone who should punch daily. Turn off for a director, a shared office login, or the second
                   login of someone who punches on their personal one — they stay on the master list but are never shown
-                  as "Not punched" on Daily Attendance.
+                  as "Not checked in" on Daily Attendance.
                 </div>
               </span>
             </label>

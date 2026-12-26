@@ -25,6 +25,12 @@ export function AppProvider({ children }) {
   // dashboard's HR Policy cards so "Leave Policy" lands on Leave Policy
   // rather than on whatever tab was open last. Same pattern as selectedJob.
   const [policyCategory, setPolicyCategory] = useState(null);
+  // A one-shot note passed between the Attendance page and Daily Attendance:
+  // { group, date, back }. Clicking "17 not checked in" on Attendance opens
+  // Daily Attendance on those 17 for that date with a way back, and Back
+  // returns the date. Same pattern as policyCategory: whichever page reads it
+  // clears it, so a later visit from the menu starts fresh.
+  const [attendanceFocus, setAttendanceFocus] = useState(null);
   const [modal, setModal] = useState(null);
   const [loading, setLoading] = useState(false);
   const { toast, showToast } = useToast();
@@ -135,6 +141,7 @@ export function AppProvider({ children }) {
     panel, setPanel,
     selectedJob, setSelectedJob,
     policyCategory, setPolicyCategory,
+    attendanceFocus, setAttendanceFocus,
     navBadges,
     modal, setModal,
     loading,

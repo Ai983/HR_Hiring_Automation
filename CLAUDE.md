@@ -270,6 +270,8 @@ nothing can drift. Do not build a copy.
 | Piece | Path |
 |---|---|
 | Daily board (Sidebar → Employee Management → **Daily Attendance**, panel id `today`) | `src/components/panels/TodayAttendance.jsx` |
+| Day summary on the **Attendance** page (panel id `attendance`) | `src/components/panels/AttendanceAdmin.jsx` |
+| The clickable number card both pages use | `src/components/attendance/DayStat.jsx` |
 | The rules, as a pure function | `src/services/dailyBoard.js` → `buildDailyBoard` |
 | Inputs | `fetchTodayBoard(date)` in `src/services/attendanceService.js` |
 | Master list page (**Employees**) | `src/components/panels/EmployeeManagement.jsx` |
@@ -279,13 +281,19 @@ nothing can drift. Do not build a copy.
 npm run attendance:verify-daily-board    # must pass after any change to dailyBoard.js
 ```
 
+- **The Attendance page leads with the day, not the log.** Its cards (checked in / not checked
+  in / late / on leave, for one date, default today) are the same `buildDailyBoard` counts.
+  Clicking one opens Daily Attendance filtered to that group via the one-shot
+  `attendanceFocus` in `AppContext` (`{ group, date, back }`); Back returns the date. The punch
+  log sits underneath and follows the date. Do not put record counts back on top: "376 total
+  records" answers nothing HR asks.
 - **Every active person gets exactly one row and one state** — `in`, `done`, `not_in`,
   `on_leave`, `off`, `exempt` — so the groups add up to the master list. The old board listed
   only people who had punched in the last 14 days, so anyone who stopped punching fell off it
   and anyone who never started was never on it: 22 of 74 people in December 2026.
 - **`hr.employee_profile.attendance_required`** (default `true`) is `false` for logins that do
   not punch: directors, shared office logins, and the work login of a two-login person. They
-  stay on the master list and show under "Do not mark attendance". Set per person in
+  stay on the master list and show under "Do not mark attendance", never "Not checked in". Set per person in
   Employees → HR Settings → "Marks attendance". It is not an access gate.
 - **`hr.attendance_last_punch()`** returns each employee's latest punch (`source = 'import'` is
   the old Google Form). It is `SECURITY INVOKER`, so `hr.attendance` RLS scopes it.

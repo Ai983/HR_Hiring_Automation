@@ -2,20 +2,34 @@ import { useState, useEffect, useCallback, useMemo } from "react";
 import { fetchTodayBoard, istDate } from "../../services/attendanceService.js";
 import AttendanceHistory from "../attendance/AttendanceHistory.jsx";
 import { useApp } from "../../context/AppContext.jsx";
+import DayStat from "../attendance/DayStat.jsx";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Daily Attendance: everyone on the master list, and whether they punched.
+// Daily Attendance: everyone on the master list, and whether they checked in.
 //
 // The punch log can only show people who punched, so anyone missing is
-// invisible there. Here every active person has a row: punched, not punched, on
-// leave, week off, or "does not mark attendance". The rules for who lands where
-// are in services/dailyBoard.js — this file only draws them.
+// invisible there. Here every active person has a row: checked in, not checked
+// in, on leave, week off, or "does not mark attendance". The rules for who
+// lands where are in services/dailyBoard.js — this file only draws them.
+//
+// The number cards are filters: click "Not Checked In" and only those people
+// are listed. The Attendance page opens this page already filtered that way
+// (attendanceFocus in AppContext) and gets a Back button to return.
 // ─────────────────────────────────────────────────────────────────────────────
+
+// Which of the board's groups each card shows. `only` narrows the rows further.
+const VIEWS = {
+  all:      { label: "Everyone" },
+  punched:  { label: "Checked in",     keys: ["in", "done", "removed"] },
+  not_in:   { label: "Not checked in", keys: ["not_in"] },
+  late:     { label: "Late",           keys: ["in", "done", "removed"], only: (r) => r.late },
+  on_leave: { label: "On leave",       keys: ["on_leave"] },
+};
 
 const STATE_META = {
   in:       { label: "Checked in",   bg: "rgba(34,197,94,0.10)",  color: "#16a34a" },
-  done:     { label: "Completed",    bg: "rgba(14,165,233,0.10)", color: "#0369a1" },
-  not_in:   { label: "Not punched",  bg: "rgba(239,68,68,0.10)",  color: "#dc2626" },
+  done:     { label: "Checked out",  bg: "rgba(14,165,233,0.10)", color: "#0369a1" },
+  not_in:   { label: "Not checked in", bg: "rgba(239,68,68,0.10)", color: "#dc2626" },
   on_leave: { label: "On leave",     bg: "rgba(168,85,247,0.10)", color: "#7c3aed" },
   off:      { label: "Week off",     bg: "rgba(138,126,114,0.12)", color: "#5a5048" },
   exempt:   { label: "Not required", bg: "rgba(138,126,114,0.12)", color: "#5a5048" },
@@ -43,13 +57,13 @@ function dayLabel(ymd, viewedYmd) {
   return d.toLocaleDateString("en-IN", opts);
 }
 
-/** What to say about someone who has not punched: when they last did. */
+/** What to say about someone who has not checked in: when they last did. */
 function lastPunchText(r, date) {
-  if (!r.last_punch_date) return "never punched";
+  if (!r.last_punch_date) return "never checked in";
   const via = r.last_punch_source === "import" ? " (Google Form)" : "";
   const n = r.days_since_punch;
   const ago = n === 1 ? "yesterday" : n > 1 ? `${n} days ago` : "";
-  return `last punch ${dayLabel(r.last_punch_date, date)}${via}${ago ? ` · ${ago}` : ""}`;
+  return `last attendance ${dayLabel(r.last_punch_date, date)}${via}${ago ? ` · ${ago}` : ""}`;
 }
 
 function PersonDrawer({ person, onClose }) {
@@ -105,7 +119,7 @@ function PersonRow({ r, date, onOpen }) {
         ) : r.state === "not_in" ? (
           <span style={{ color: stale ? "#dc2626" : "#8a7e72", fontWeight: stale ? 700 : 400 }}>{lastPunchText(r, date)}</span>
         ) : (
-          <span style={{ color: "#b0a898" }}>no punch</span>
+          <span style={{ color: "#b0a898" }}>no check-in</span>
         )}
         {r.worked_minutes ? <div style={{ fontSize: 11, color: "#b0a898" }}>{hrs(r.worked_minutes)}{r.ot_minutes ? ` · OT ${hrs(r.ot_minutes)}` : ""}</div> : null}
       </div>
@@ -131,29 +145,27 @@ function Section({ title, hint, rows, date, onOpen }) {
   );
 }
 
-function Stat({ tone, value, label, note }) {
-  return (
-    <div className={`stat-card ${tone}`}>
-      <div className="stat-val">{value ?? "—"}</div>
-      <div className="stat-lbl">{label}</div>
-      {note ? <div style={{ fontSize: 11, color: "#b0a898", marginTop: 3 }}>{note}</div> : null}
-    </div>
-  );
-}
-
 const csvCell = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
 
 export default function TodayAttendance() {
-  const { showToast, ctx } = useApp();
+  const { showToast, ctx, setPanel, attendanceFocus, setAttendanceFocus } = useApp();
   // The same answer the database gives (hr.is_hr_admin, via hr.my_context). RLS
   // is what enforces it; without this check a non-admin would get the master
   // list with only their own punch, and everyone else shown as "not punched".
   const isHrAdmin = !!ctx?.is_hr_admin;
-  const [date, setDate] = useState(() => istDate());
+  // Opened from a number on the Attendance page: start on that day and that
+  // group, and remember where Back goes. Opened from the menu: today, everyone.
+  const [date, setDate] = useState(() => attendanceFocus?.date || istDate());
+  const [view, setView] = useState(() => (VIEWS[attendanceFocus?.group] ? attendanceFocus.group : "all"));
+  const [backTo] = useState(() => attendanceFocus?.back || "dashboard");
   const [board, setBoard] = useState(null);
   const [loading, setLoading] = useState(true);
   const [person, setPerson] = useState(null);
   const [search, setSearch] = useState("");
+
+  // Read once, then cleared, so opening this page from the menu later is not
+  // still filtered by an old click.
+  useEffect(() => { if (attendanceFocus) setAttendanceFocus(null); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const load = useCallback(async () => {
     if (!isHrAdmin) { setLoading(false); return; }
@@ -172,19 +184,35 @@ export default function TodayAttendance() {
     return () => clearInterval(t);
   }, [date, load, isHrAdmin]);
 
+  // What is on screen: the board's groups, narrowed by the chosen card and then
+  // by the search box. The download gives exactly these rows.
   const groups = useMemo(() => {
     const g = board?.groups;
     if (!g) return null;
+    const v = VIEWS[view];
     const q = search.trim().toLowerCase();
-    if (!q) return g;
-    const hit = (r) => [r.full_name, r.employee_code, r.phone, r.designation, r.site_name]
-      .some((v) => String(v || "").toLowerCase().includes(q));
-    return Object.fromEntries(Object.entries(g).map(([k, rows]) => [k, rows.filter(hit)]));
-  }, [board, search]);
+    const hit = (r) => !q || [r.full_name, r.employee_code, r.phone, r.designation, r.site_name]
+      .some((x) => String(x || "").toLowerCase().includes(q));
+    return Object.fromEntries(Object.entries(g).map(([k, rows]) => [
+      k,
+      v.keys && !v.keys.includes(k) ? [] : rows.filter((r) => (!v.only || v.only(r)) && hit(r)),
+    ]));
+  }, [board, search, view]);
+
+  // Back to where this page was opened from. Going back to the Attendance page
+  // takes the date along, so it reopens on the day that was being looked at.
+  const goBack = () => {
+    if (backTo === "attendance") setAttendanceFocus({ date });
+    setPanel(backTo);
+  };
+  const back = <button className="btn-ghost" style={{ marginBottom: 6, marginLeft: -10 }} onClick={goBack}>
+    {backTo === "attendance" ? "← Back to Attendance" : "← Back"}
+  </button>;
 
   if (!isHrAdmin) {
     return (
       <div className="fade-in">
+        {back}
         <div className="page-title">Daily Attendance</div>
         <div className="card" style={{ padding: 40, textAlign: "center", maxWidth: 560, margin: "24px auto" }}>
           <div style={{ fontSize: 30, marginBottom: 10 }}>🔒</div>
@@ -207,9 +235,13 @@ export default function TodayAttendance() {
   const isToday = date === istDate();
   const shown = groups ? Object.values(groups).reduce((n, rows) => n + rows.length, 0) : 0;
 
+  // Click a card to list only those people; click it again to list everyone.
+  const pick = (v) => setView((cur) => (cur === v ? "all" : v));
+  const ORDER = ["not_in", "in", "done", "on_leave", "off", "exempt", "removed"];
+
   const exportCSV = () => {
-    const out = [["Employee ID", "Name", "Designation", "Phone", "Status", "Late", "In", "Out", "Site", "Last punch"]];
-    for (const r of [...board.rows, ...board.groups.removed]) {
+    const out = [["Employee ID", "Name", "Designation", "Phone", "Status", "Late", "In", "Out", "Site", "Last attendance"]];
+    for (const r of ORDER.flatMap((k) => groups[k])) {
       out.push([
         r.employee_code, r.full_name, r.designation, r.phone,
         (STATE_META[r.state] || STATE_META.not_in).label + (r.removed ? " (removed since)" : ""),
@@ -219,19 +251,20 @@ export default function TodayAttendance() {
     }
     const a = document.createElement("a");
     a.href = URL.createObjectURL(new Blob([out.map((r) => r.map(csvCell).join(",")).join("\n")], { type: "text/csv" }));
-    a.download = `daily_attendance_${date}.csv`;
+    a.download = `daily_attendance_${date}${view === "all" ? "" : `_${view}`}.csv`;
     a.click();
   };
 
   return (
     <div className="fade-in">
+      {back}
       <div className="page-title">Daily Attendance</div>
       <div className="page-sub">
-        Everyone on the master list, and whether they punched{isToday ? " today" : " on this date"}. Click anyone to see their full record.
+        Everyone on the master list, and whether they checked in{isToday ? " today" : " on this date"}. Click a number to list only those people; click a person to see their full record.
         {c && (
           <>
             {" "}The master list has <strong>{c.master}</strong> active people, the same as the Hub:
-            {" "}<strong>{c.punched}</strong> punched, <strong>{c.not_in}</strong> not punched, {c.on_leave} on leave
+            {" "}<strong>{c.punched}</strong> checked in, <strong>{c.not_in}</strong> not checked in, {c.on_leave} on leave
             {c.off ? <>, {c.off} on week off</> : null}, {c.exempt} who do not mark attendance
             {c.joined_later ? <>, {c.joined_later} added after this date</> : null}.
           </>
@@ -239,11 +272,14 @@ export default function TodayAttendance() {
       </div>
 
       <div className="stat-row" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", marginBottom: 18 }}>
-        <Stat tone="s3" value={c?.punched} label="Punched" note={c ? `${c.in} still in · ${c.done} completed` : ""} />
-        <Stat tone="s2" value={c?.not_in} label="Not Punched" note={c ? `of ${c.expected} expected` : ""} />
-        <Stat tone="s4" value={c?.late} label="Late" />
-        <Stat tone="s1" value={c?.on_leave} label="On Leave" />
-        <Stat tone="s1" value={c?.master} label="Master List" note={c ? `${c.exempt} do not mark attendance` : ""} />
+        <DayStat tone="s3" value={c?.punched} label="Checked In" note={c ? `${c.in} still at work · ${c.done} checked out` : ""}
+          hint="" active={view === "punched"} onClick={() => pick("punched")} />
+        <DayStat tone="s2" value={c?.not_in} label="Not Checked In" note={c ? `of ${c.expected} expected` : ""}
+          valueColor={c?.not_in ? "#dc2626" : undefined} hint="" active={view === "not_in"} onClick={() => pick("not_in")} />
+        <DayStat tone="s4" value={c?.late} label="Late" hint="" active={view === "late"} onClick={() => pick("late")} />
+        <DayStat tone="s1" value={c?.on_leave} label="On Leave" hint="" active={view === "on_leave"} onClick={() => pick("on_leave")} />
+        <DayStat tone="s1" value={c?.master} label="Master List" note={c ? `${c.exempt} do not mark attendance` : ""}
+          hint="" active={view === "all"} onClick={() => setView("all")} />
       </div>
 
       <div className="card" style={{ marginBottom: 16, display: "flex", gap: 12, alignItems: "flex-end", flexWrap: "wrap" }}>
@@ -260,6 +296,16 @@ export default function TodayAttendance() {
         <button className="btn-outline" onClick={exportCSV} disabled={!board}>⬇ Download list</button>
       </div>
 
+      {view !== "all" && groups && (
+        <div className="card" style={{ marginBottom: 16, padding: "10px 16px", display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+          <div style={{ flex: "1 1 220px", fontSize: 13, color: "#5a5048" }}>
+            Showing only: <strong style={{ color: "#1a1612" }}>{VIEWS[view].label}</strong> ({shown - groups.removed.length})
+            {groups.removed.length ? ` · plus ${groups.removed.length} removed since, listed at the end` : ""}
+          </div>
+          <button className="btn-outline" onClick={() => setView("all")}>Show everyone</button>
+        </div>
+      )}
+
       {loading && !board ? (
         <div className="card" style={{ padding: 40, textAlign: "center", color: "#8a7e72" }}>Loading…</div>
       ) : !groups ? (
@@ -268,20 +314,22 @@ export default function TodayAttendance() {
         </div>
       ) : shown === 0 ? (
         <div className="card" style={{ padding: 40, textAlign: "center", color: "#8a7e72" }}>
-          {search ? "Nobody on the list matches that search." : "Nobody is on the master list."}
+          {search ? "Nobody on the list matches that search."
+            : view !== "all" ? `Nobody is in the "${VIEWS[view].label}" list for this date.`
+            : "Nobody is on the master list."}
         </div>
       ) : (
         <>
-          <Section title="Not punched" date={date} onOpen={setPerson} rows={groups.not_in}
-            hint="Expected to punch and has not. Most recent punchers first; a red date means no punch for a week or more." />
+          <Section title="Not checked in" date={date} onOpen={setPerson} rows={groups.not_in}
+            hint="Expected to check in and has not. Most recent first; a red date means no attendance for a week or more." />
           <Section title="Still checked in" date={date} onOpen={setPerson} rows={groups.in}
-            hint="Punched in, no check-out yet." />
-          <Section title="Completed" date={date} onOpen={setPerson} rows={groups.done} />
+            hint="Checked in, no check-out yet." />
+          <Section title="Checked out" date={date} onOpen={setPerson} rows={groups.done} />
           <Section title="On leave" date={date} onOpen={setPerson} rows={groups.on_leave} />
           <Section title="Week off / holiday" date={date} onOpen={setPerson} rows={groups.off} />
           <Section title="Do not mark attendance" date={date} onOpen={setPerson} rows={groups.exempt}
-            hint="On the master list, but not expected to punch: directors, shared office logins, second logins. Change this in Employees → HR Settings." />
-          <Section title="Punched that day, removed since" date={date} onOpen={setPerson} rows={groups.removed}
+            hint="On the master list, but not expected to check in: directors, shared office logins, second logins. Change this in Employees → HR Settings." />
+          <Section title="Checked in that day, removed since" date={date} onOpen={setPerson} rows={groups.removed}
             hint="No longer on the master list. Not counted in the numbers above." />
         </>
       )}

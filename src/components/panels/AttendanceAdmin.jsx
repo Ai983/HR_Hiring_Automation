@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
-import { fetchAttendance, fetchEmployees, updateAttendanceRecord, deleteAttendanceRecord, fetchTodayBoard } from "../../services/attendanceService.js";
+import { fetchAttendance, fetchEmployees, updateAttendanceRecord, deleteAttendanceRecord, fetchTodayBoard, istDate } from "../../services/attendanceService.js";
 import { useApp } from "../../context/AppContext.jsx";
+import DayStat from "../attendance/DayStat.jsx";
 
 const STATUS_OPTS   = ["present", "late", "absent", "half_day", "on_leave"];
 const STATUS_COLORS = {
@@ -78,40 +79,41 @@ function SelfieModal({ url, name, onClose }) {
   );
 }
 
-// This page is a log of punches, so it can only ever show people who punched.
-// The strip says how many of the master list have and have not punched today,
-// and links to Daily Attendance, which names them.
-function TodayStrip() {
-  const { ctx, setPanel } = useApp();
-  const [c, setC] = useState(null);
-  const isHrAdmin = !!ctx?.is_hr_admin;   // anyone else would get a count of only themselves
-  useEffect(() => {
-    if (!isHrAdmin) return;
-    let alive = true;
-    fetchTodayBoard().then((b) => { if (alive && b) setC(b.counts); }).catch(() => {});   // the strip is an extra; the log still works without it
-    return () => { alive = false; };
-  }, [isHrAdmin]);
-  if (!c) return null;
-  return (
-    <div className="card" style={{ marginBottom: 16, padding: "12px 16px", display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
-      <div style={{ flex: "1 1 260px", fontSize: 13, color: "#5a5048" }}>
-        <strong style={{ color: "#1a1612" }}>Today:</strong> {c.punched} of {c.expected} expected people have punched
-        {" · "}<strong style={{ color: c.not_in ? "#dc2626" : "#16a34a" }}>{c.not_in} not punched</strong>
-        {c.on_leave ? ` · ${c.on_leave} on leave` : ""}
-      </div>
-      <button className="btn-outline" onClick={() => setPanel("today")}>See who has not punched →</button>
-    </div>
-  );
-}
-
 export default function AttendanceAdmin() {
-  const { showToast, ctx } = useApp();
+  const { showToast, ctx, setPanel, attendanceFocus, setAttendanceFocus } = useApp();
   const [records,   setRecords]   = useState([]);
   const [employees, setEmployees] = useState([]);
   const [loading,   setLoading]   = useState(true);
   const [empFilter, setEmpFilter] = useState("");
-  const [dateFrom,  setDateFrom]  = useState(() => { const d = new Date(); d.setDate(d.getDate() - 7); return d.toISOString().slice(0, 10); });
-  const [dateTo,    setDateTo]    = useState(() => new Date().toISOString().slice(0, 10));
+  // One day at a time, starting on today. The numbers at the top are for `day`;
+  // the punch log below starts on the same day and can be widened with From/To.
+  // Coming back from a list opened here, reopen on the day that was on screen.
+  const [day,       setDay]       = useState(() => attendanceFocus?.date || istDate());
+  const [dateFrom,  setDateFrom]  = useState(() => attendanceFocus?.date || istDate());
+  const [dateTo,    setDateTo]    = useState(() => attendanceFocus?.date || istDate());
+  useEffect(() => { if (attendanceFocus) setAttendanceFocus(null); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  // The day's numbers over the whole master list (see services/dailyBoard.js).
+  // A punch log alone can only count people who punched; it cannot say who did not.
+  const [summary,   setSummary]   = useState({ state: "loading", counts: null });
+  // Anyone but an HR admin is only sent their own punches, so their "not
+  // checked in" count would be everyone else. Show them no numbers at all.
+  const isHrAdmin = !!ctx?.is_hr_admin;
+
+  const pickDay = (d) => { if (!d) return; setDay(d); setDateFrom(d); setDateTo(d); };
+
+  const loadSummary = useCallback(async () => {
+    if (!isHrAdmin) return;
+    setSummary({ state: "loading", counts: null });
+    try {
+      const b = await fetchTodayBoard(day);
+      setSummary(b ? { state: "ok", counts: b.counts } : { state: "error", counts: null });
+    } catch { setSummary({ state: "error", counts: null }); }
+  }, [day, isHrAdmin]);
+
+  useEffect(() => { loadSummary(); }, [loadSummary]);
+
+  // Open the names behind a number: Daily Attendance, on this day and this group.
+  const openList = (group) => { setAttendanceFocus({ group, date: day, back: "attendance" }); setPanel("today"); };
   const [editModal, setEditModal] = useState(null);
   const [selfieModal, setSelfieModal] = useState(null);
 
@@ -142,12 +144,6 @@ export default function AttendanceAdmin() {
     } catch { showToast("Failed to delete record."); }
   };
 
-  // Stats for current filter
-  const totalIn  = records.filter((r) => r.type === "check_in").length;
-  const totalOut = records.filter((r) => r.type === "check_out").length;
-  const lateCount = records.filter((r) => r.status === "late").length;
-  const uniqueDays = new Set(records.map((r) => r.recorded_at?.slice(0, 10))).size;
-
   // Export CSV
   const exportCSV = () => {
     const rows = [["Employee ID", "Name", "Department", "Type", "Date & Time", "Status", "Site", "Verified", "Accuracy (m)", "Latitude", "Longitude", "Address", "Selfie URL", "Admin Notes"]];
@@ -176,37 +172,73 @@ export default function AttendanceAdmin() {
     a.click();
   };
 
+  const c = summary.counts;
+  const isToday = day === istDate();
+
   return (
     <div className="fade-in">
-      <div className="page-title">Attendance Records</div>
-      <div className="page-sub">View and manage all employee attendance. Only admin can edit records.</div>
+      <button className="btn-ghost" style={{ marginBottom: 6, marginLeft: -10 }} onClick={() => setPanel("dashboard")}>← Back</button>
+      <div className="page-title">Attendance</div>
+      <div className="page-sub">
+        Who has checked in and who has not, for the day you pick. Click a number to see the names.
+      </div>
 
-      <TodayStrip />
+      {isHrAdmin && (
+        <>
+          <div className="card" style={{ marginBottom: 16, display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
+            <div className="form-field">
+              <label className="form-label" htmlFor="att-day">Date</label>
+              <input id="att-day" className="form-input" type="date" value={day} max={istDate()} onChange={(e) => pickDay(e.target.value)} />
+            </div>
+            {!isToday && <button className="btn-outline" onClick={() => pickDay(istDate())}>Today</button>}
+            <button className="btn-outline" onClick={() => { loadSummary(); load(); }}>↻ Refresh</button>
+            <div style={{ flex: "1 1 240px", fontSize: 13, color: "#8a7e72", paddingBottom: 10 }}>
+              {summary.state === "error"
+                ? <span style={{ color: "#dc2626" }}>The numbers for this day could not be loaded. Press Refresh to try again.</span>
+                : c
+                  ? <>
+                      <strong style={{ color: "#1a1612" }}>{c.master}</strong> people on the master list
+                      {c.off ? <> · {c.off} on week off or holiday</> : null}
+                      {" · "}{c.exempt} do not mark attendance
+                      {c.joined_later ? <> · {c.joined_later} added after this date</> : null}
+                    </>
+                  : "Loading…"}
+            </div>
+          </div>
 
-      {/* Stats */}
-      <div className="stat-row" style={{ gridTemplateColumns: "repeat(4,1fr)", marginBottom: 20 }}>
-        <div className="stat-card s1"><div className="stat-val">{records.length}</div><div className="stat-lbl">Total Records</div></div>
-        <div className="stat-card s3"><div className="stat-val">{totalIn}</div><div className="stat-lbl">Check-ins</div></div>
-        <div className="stat-card s2"><div className="stat-val">{totalOut}</div><div className="stat-lbl">Check-outs</div></div>
-        <div className="stat-card s4"><div className="stat-val">{lateCount}</div><div className="stat-lbl">Late Arrivals</div></div>
+          <div className="stat-row" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", marginBottom: 24 }}>
+            <DayStat tone="s3" value={c?.punched} label={isToday ? "Checked In Today" : "Checked In"}
+              note={c ? `${c.in} still at work · ${c.done} checked out` : ""} onClick={c ? () => openList("punched") : undefined} />
+            <DayStat tone="s2" value={c?.not_in} label={isToday ? "Not Checked In Today" : "Not Checked In"}
+              valueColor={c?.not_in ? "#dc2626" : undefined}
+              note={c ? `of ${c.expected} expected` : ""} onClick={c ? () => openList("not_in") : undefined} />
+            <DayStat tone="s4" value={c?.late} label="Late" onClick={c ? () => openList("late") : undefined} />
+            <DayStat tone="s1" value={c?.on_leave} label="On Leave" onClick={c ? () => openList("on_leave") : undefined} />
+          </div>
+        </>
+      )}
+
+      <div style={{ fontFamily: "'Fraunces',serif", fontWeight: 700, fontSize: 18, color: "#1a1612", marginBottom: 2 }}>Punch log</div>
+      <div style={{ fontSize: 13, color: "#8a7e72", marginBottom: 12 }}>
+        Every check-in and check-out, with place and selfie. It follows the date above; change From and To to see more days. Only admin can edit records.
       </div>
 
       {/* Filters */}
       <div className="card" style={{ marginBottom: 16, display: "flex", gap: 12, flexWrap: "wrap", alignItems: "flex-end" }}>
         <div className="form-field" style={{ minWidth: 200, flex: 1 }}>
-          <label className="form-label">Employee</label>
-          <select className="form-input" value={empFilter} onChange={(e) => setEmpFilter(e.target.value)}>
+          <label className="form-label" htmlFor="log-emp">Employee</label>
+          <select id="log-emp" className="form-input" value={empFilter} onChange={(e) => setEmpFilter(e.target.value)}>
             <option value="">All Employees</option>
             {employees.map((e) => <option key={e.id} value={e.id}>{e.employee_code} — {e.full_name}</option>)}
           </select>
         </div>
         <div className="form-field">
-          <label className="form-label">From</label>
-          <input className="form-input" type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} />
+          <label className="form-label" htmlFor="log-from">From</label>
+          <input id="log-from" className="form-input" type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} />
         </div>
         <div className="form-field">
-          <label className="form-label">To</label>
-          <input className="form-input" type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} />
+          <label className="form-label" htmlFor="log-to">To</label>
+          <input id="log-to" className="form-input" type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} />
         </div>
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
           <button className="btn-outline" onClick={exportCSV} title="Export to CSV">⬇ Export CSV</button>
@@ -218,7 +250,7 @@ export default function AttendanceAdmin() {
         {loading ? (
           <div style={{ padding: 40, textAlign: "center", color: "#8a7e72" }}>Loading records…</div>
         ) : records.length === 0 ? (
-          <div style={{ padding: 40, textAlign: "center", color: "#8a7e72" }}>No attendance records for the selected filters.</div>
+          <div style={{ padding: 40, textAlign: "center", color: "#8a7e72" }}>No check-ins or check-outs for the selected dates.</div>
         ) : (
           <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 900 }}>
             <thead>
