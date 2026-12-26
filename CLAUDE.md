@@ -260,6 +260,49 @@ override row the view honours. Sidebar → Employee Management → **Attendance 
 
 ---
 
+## The master list and Daily Attendance (built 26 Dec 2026)
+
+**The master list is not stored in HireFlow.** `hr.employees` is a view of `public.employees`,
+the Hub's Employee Management. Active rows are the master list; a person added, edited or
+removed in the Hub is added, edited or removed here on the next load. There is no sync job, so
+nothing can drift. Do not build a copy.
+
+| Piece | Path |
+|---|---|
+| Daily board (Sidebar → Employee Management → **Daily Attendance**, panel id `today`) | `src/components/panels/TodayAttendance.jsx` |
+| The rules, as a pure function | `src/services/dailyBoard.js` → `buildDailyBoard` |
+| Inputs | `fetchTodayBoard(date)` in `src/services/attendanceService.js` |
+| Master list page (**Employees**) | `src/components/panels/EmployeeManagement.jsx` |
+| Migrations (both applied live 26 Dec 2026) | `20261226120000_hr_attendance_required_and_last_punch.sql`, `20261226130000_hr_employees_view_close_anon_read.sql` |
+
+```bash
+npm run attendance:verify-daily-board    # must pass after any change to dailyBoard.js
+```
+
+- **Every active person gets exactly one row and one state** — `in`, `done`, `not_in`,
+  `on_leave`, `off`, `exempt` — so the groups add up to the master list. The old board listed
+  only people who had punched in the last 14 days, so anyone who stopped punching fell off it
+  and anyone who never started was never on it: 22 of 74 people in December 2026.
+- **`hr.employee_profile.attendance_required`** (default `true`) is `false` for logins that do
+  not punch: directors, shared office logins, and the work login of a two-login person. They
+  stay on the master list and show under "Do not mark attendance". Set per person in
+  Employees → HR Settings → "Marks attendance". It is not an access gate.
+- **`hr.attendance_last_punch()`** returns each employee's latest punch (`source = 'import'` is
+  the old Google Form). It is `SECURITY INVOKER`, so `hr.attendance` RLS scopes it.
+- **Gate = `ctx.is_hr_admin`.** A non-admin only receives their own punches, which would make
+  everyone else look "not punched", so the board refuses to draw instead.
+- `attendance_day` has no row for someone outside their first-to-last record, so the week-off
+  and holiday test is repeated in `dailyBoard.js` for them. Keep the two in step.
+- **`anon` has no grant on `hr.employees`, `attendance_subject`, `attendance_day`,
+  `attendance_month`** (revoked 26 Dec 2026). `hr.employees` is owner-rights, not
+  `security_invoker`, so that grant was the only thing between the internet and the staff
+  directory. If you drop and re-create one of them, revoke again.
+- **Past dates are only as complete as the import.** The Google Form was used until
+  25 Dec 2026 but imported only to 28 Aug 2026, so a form-era punch after that shows here as
+  "not punched".
+
+---
+
 ## The candidate application form (built 31 Aug 2026)
 
 A shareable public link a candidate fills in themselves. **No login.** The

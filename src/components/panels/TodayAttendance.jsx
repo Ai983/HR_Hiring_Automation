@@ -1,27 +1,29 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import { fetchTodayBoard, istDate } from "../../services/attendanceService.js";
 import AttendanceHistory from "../attendance/AttendanceHistory.jsx";
 import { useApp } from "../../context/AppContext.jsx";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// The daily view the Attendance Records panel could not give: who is in, who is
-// late, who is still out — and who has not punched at all. That last list is the
-// point. A punch log can only show people who punched, so anyone missing was
-// invisible; here they get a row.
+// Daily Attendance: everyone on the master list, and whether they punched.
+//
+// The punch log can only show people who punched, so anyone missing is
+// invisible there. Here every active person has a row: punched, not punched, on
+// leave, week off, or "does not mark attendance". The rules for who lands where
+// are in services/dailyBoard.js — this file only draws them.
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Mirrors hr.is_hr_admin() exactly — keep the two in step. RLS is what actually
-// enforces this; the check here exists only so a non-admin gets told why the
-// board is empty instead of a screen of zeros that looks like a broken feature.
-// Every role has the `attendance` module, so ordinary employees do reach this panel.
-const HR_ADMIN_ROLES = new Set(["admin", "hr", "founder", "management", "ai", "mis"]);
-
 const STATE_META = {
-  in:       { label: "Checked in",  bg: "rgba(34,197,94,0.10)",  color: "#16a34a" },
-  done:     { label: "Completed",   bg: "rgba(14,165,233,0.10)", color: "#0369a1" },
-  not_in:   { label: "Not punched", bg: "rgba(239,68,68,0.10)",  color: "#dc2626" },
-  on_leave: { label: "On leave",    bg: "rgba(168,85,247,0.10)", color: "#7c3aed" },
+  in:       { label: "Checked in",   bg: "rgba(34,197,94,0.10)",  color: "#16a34a" },
+  done:     { label: "Completed",    bg: "rgba(14,165,233,0.10)", color: "#0369a1" },
+  not_in:   { label: "Not punched",  bg: "rgba(239,68,68,0.10)",  color: "#dc2626" },
+  on_leave: { label: "On leave",     bg: "rgba(168,85,247,0.10)", color: "#7c3aed" },
+  off:      { label: "Week off",     bg: "rgba(138,126,114,0.12)", color: "#5a5048" },
+  exempt:   { label: "Not required", bg: "rgba(138,126,114,0.12)", color: "#5a5048" },
 };
+
+const chip = { marginLeft: 6, padding: "1px 7px", borderRadius: 20, fontSize: 10, fontWeight: 700, whiteSpace: "nowrap" };
+const amber = { background: "rgba(245,158,11,0.12)", color: "#b45309" };
+const grey  = { background: "rgba(138,126,114,0.14)", color: "#5a5048" };
 
 function hhmm(iso) {
   if (!iso) return "—";
@@ -31,6 +33,23 @@ function hrs(mins) {
   if (!mins) return "—";
   const h = Math.floor(mins / 60), m = mins % 60;
   return h ? `${h}h ${m ? `${m}m` : ""}`.trim() : `${m}m`;
+}
+/** "25 Dec", with the year only when it is not the year on screen. */
+function dayLabel(ymd, viewedYmd) {
+  if (!ymd) return "";
+  const d = new Date(`${ymd}T00:00:00Z`);
+  const opts = { day: "numeric", month: "short", timeZone: "UTC" };
+  if (ymd.slice(0, 4) !== viewedYmd.slice(0, 4)) opts.year = "numeric";
+  return d.toLocaleDateString("en-IN", opts);
+}
+
+/** What to say about someone who has not punched: when they last did. */
+function lastPunchText(r, date) {
+  if (!r.last_punch_date) return "never punched";
+  const via = r.last_punch_source === "import" ? " (Google Form)" : "";
+  const n = r.days_since_punch;
+  const ago = n === 1 ? "yesterday" : n > 1 ? `${n} days ago` : "";
+  return `last punch ${dayLabel(r.last_punch_date, date)}${via}${ago ? ` · ${ago}` : ""}`;
 }
 
 function PersonDrawer({ person, onClose }) {
@@ -49,28 +68,45 @@ function PersonDrawer({ person, onClose }) {
   );
 }
 
-function PersonRow({ r, onOpen }) {
-  const meta = STATE_META[r.state] || STATE_META.not_in;
+function PersonRow({ r, date, onOpen }) {
+  const base = STATE_META[r.state] || STATE_META.not_in;
+  const meta = r.off_reason === "holiday" ? { ...base, label: "Holiday" } : base;
+  const sub = [r.employee_code, r.designation, r.site_name, r.phone].filter(Boolean).join(" · ");
+  const leave = r.state === "on_leave"
+    ? `${(r.leave_type || "leave").replace("_", " ")} leave${r.leave_pending ? " requested, not yet approved" : ""}`
+    : "";
+  // A week without a punch is no longer "forgot today".
+  const stale = r.state === "not_in" && (r.days_since_punch === null || r.days_since_punch >= 7);
+
   return (
     <div
+      role="button" tabIndex={0}
       onClick={() => onOpen(r)}
-      style={{ display: "flex", alignItems: "center", gap: 12, padding: "11px 14px", borderTop: "1px solid #f0ece5", cursor: "pointer" }}
+      onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpen(r); } }}
+      style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px 12px", padding: "11px 14px", borderTop: "1px solid #f0ece5", cursor: "pointer" }}
       onMouseEnter={(e) => (e.currentTarget.style.background = "#faf8f5")}
       onMouseLeave={(e) => (e.currentTarget.style.background = "")}
     >
-      <div style={{ flex: 1, minWidth: 0 }}>
+      <div style={{ flex: "1 1 200px", minWidth: 0 }}>
         <div style={{ fontWeight: 700, fontSize: 13, color: "#1a1612" }}>
           {r.full_name}
-          {r.late && <span style={{ marginLeft: 8, padding: "1px 7px", borderRadius: 20, fontSize: 10, fontWeight: 700, background: "rgba(245,158,11,0.12)", color: "#b45309" }}>Late</span>}
-          {r.flagged && <span style={{ marginLeft: 6, padding: "1px 7px", borderRadius: 20, fontSize: 10, fontWeight: 700, background: "rgba(245,158,11,0.12)", color: "#b45309" }} title="GPS could not confirm the site">⚠ GPS</span>}
+          {r.late && <span style={{ ...chip, ...amber }}>Late</span>}
+          {r.flagged && <span style={{ ...chip, ...amber }} title="GPS could not confirm the site">⚠ GPS</span>}
+          {r.hr_marked && <span style={{ ...chip, ...grey }} title="This day was corrected in Attendance Fix">HR marked: {r.hr_marked.replace("_", " ")}</span>}
+          {r.removed && <span style={{ ...chip, ...grey }}>Removed since</span>}
         </div>
-        <div style={{ fontSize: 11, color: "#8a7e72", marginTop: 2 }}>
-          {r.employee_code || "—"}{r.site_name ? ` · ${r.site_name}` : ""}
-          {r.state === "on_leave" ? ` · ${(r.leave_type || r.day_status || "leave").replace("_", " ")}` : ""}
+        <div style={{ fontSize: 11, color: "#8a7e72", marginTop: 2, overflowWrap: "anywhere" }}>
+          {sub || "—"}{leave ? ` · ${leave}` : ""}
         </div>
       </div>
       <div style={{ textAlign: "right", fontSize: 12, color: "#5a5048", whiteSpace: "nowrap" }}>
-        {r.state === "not_in" ? <span style={{ color: "#b0a898" }}>no punch</span> : <>{hhmm(r.in_at)} → {r.out_at ? hhmm(r.out_at) : <span style={{ color: "#b45309" }}>—</span>}</>}
+        {r.punched ? (
+          <>{hhmm(r.in_at)} → {r.out_at ? hhmm(r.out_at) : <span style={{ color: "#b45309" }}>—</span>}</>
+        ) : r.state === "not_in" ? (
+          <span style={{ color: stale ? "#dc2626" : "#8a7e72", fontWeight: stale ? 700 : 400 }}>{lastPunchText(r, date)}</span>
+        ) : (
+          <span style={{ color: "#b0a898" }}>no punch</span>
+        )}
         {r.worked_minutes ? <div style={{ fontSize: 11, color: "#b0a898" }}>{hrs(r.worked_minutes)}{r.ot_minutes ? ` · OT ${hrs(r.ot_minutes)}` : ""}</div> : null}
       </div>
       <span style={{ padding: "3px 9px", borderRadius: 20, fontSize: 10.5, fontWeight: 700, background: meta.bg, color: meta.color, whiteSpace: "nowrap" }}>
@@ -80,7 +116,7 @@ function PersonRow({ r, onOpen }) {
   );
 }
 
-function Section({ title, hint, rows, onOpen }) {
+function Section({ title, hint, rows, date, onOpen }) {
   if (!rows.length) return null;
   return (
     <div className="card" style={{ padding: 0, marginBottom: 16, overflow: "hidden" }}>
@@ -90,24 +126,40 @@ function Section({ title, hint, rows, onOpen }) {
         </div>
         {hint && <div style={{ fontSize: 11.5, color: "#b0a898", marginTop: 3 }}>{hint}</div>}
       </div>
-      {rows.map((r) => <PersonRow key={r.subject_id} r={r} onOpen={onOpen} />)}
+      {rows.map((r) => <PersonRow key={r.subject_id} r={r} date={date} onOpen={onOpen} />)}
     </div>
   );
 }
 
+function Stat({ tone, value, label, note }) {
+  return (
+    <div className={`stat-card ${tone}`}>
+      <div className="stat-val">{value ?? "—"}</div>
+      <div className="stat-lbl">{label}</div>
+      {note ? <div style={{ fontSize: 11, color: "#b0a898", marginTop: 3 }}>{note}</div> : null}
+    </div>
+  );
+}
+
+const csvCell = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+
 export default function TodayAttendance() {
   const { showToast, ctx } = useApp();
-  const isHrAdmin = HR_ADMIN_ROLES.has(String(ctx?.role || "").toLowerCase());
+  // The same answer the database gives (hr.is_hr_admin, via hr.my_context). RLS
+  // is what enforces it; without this check a non-admin would get the master
+  // list with only their own punch, and everyone else shown as "not punched".
+  const isHrAdmin = !!ctx?.is_hr_admin;
   const [date, setDate] = useState(() => istDate());
   const [board, setBoard] = useState(null);
   const [loading, setLoading] = useState(true);
   const [person, setPerson] = useState(null);
+  const [search, setSearch] = useState("");
 
   const load = useCallback(async () => {
     if (!isHrAdmin) { setLoading(false); return; }
     setLoading(true);
     try { setBoard(await fetchTodayBoard(date)); }
-    catch { showToast("Could not load today's attendance."); }
+    catch { setBoard(null); showToast("Could not load the attendance board."); }
     finally { setLoading(false); }
   }, [date, isHrAdmin]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -120,18 +172,28 @@ export default function TodayAttendance() {
     return () => clearInterval(t);
   }, [date, load, isHrAdmin]);
 
+  const groups = useMemo(() => {
+    const g = board?.groups;
+    if (!g) return null;
+    const q = search.trim().toLowerCase();
+    if (!q) return g;
+    const hit = (r) => [r.full_name, r.employee_code, r.phone, r.designation, r.site_name]
+      .some((v) => String(v || "").toLowerCase().includes(q));
+    return Object.fromEntries(Object.entries(g).map(([k, rows]) => [k, rows.filter(hit)]));
+  }, [board, search]);
+
   if (!isHrAdmin) {
     return (
       <div className="fade-in">
-        <div className="page-title">Today</div>
+        <div className="page-title">Daily Attendance</div>
         <div className="card" style={{ padding: 40, textAlign: "center", maxWidth: 560, margin: "24px auto" }}>
           <div style={{ fontSize: 30, marginBottom: 10 }}>🔒</div>
           <div style={{ fontFamily: "'Fraunces',serif", fontWeight: 700, fontSize: 18, color: "#1a1612", marginBottom: 8 }}>
-            This board is for HR and admins
+            This board is for HR admins
           </div>
           <p style={{ fontSize: 13, color: "#8a7e72", lineHeight: 1.6, marginBottom: 0 }}>
-            You're signed in as <strong>{ctx?.name}</strong> ({ctx?.role || "employee"}), so the
-            database only returns your own attendance — the team board would show all zeros.
+            You're signed in as <strong>{ctx?.name}</strong>, so the database only returns your own
+            attendance.
             <br /><br />
             To see your own record, open the attendance portal and tap <strong>My Attendance</strong>.
             Ask an admin if you need the team view.
@@ -142,47 +204,85 @@ export default function TodayAttendance() {
   }
 
   const c = board?.counts;
-  const rows = board?.rows || [];
-  const notIn   = rows.filter((r) => r.state === "not_in");
-  const stillIn = rows.filter((r) => r.state === "in");
-  const done    = rows.filter((r) => r.state === "done");
-  const onLeave = rows.filter((r) => r.state === "on_leave");
+  const isToday = date === istDate();
+  const shown = groups ? Object.values(groups).reduce((n, rows) => n + rows.length, 0) : 0;
+
+  const exportCSV = () => {
+    const out = [["Employee ID", "Name", "Designation", "Phone", "Status", "Late", "In", "Out", "Site", "Last punch"]];
+    for (const r of [...board.rows, ...board.groups.removed]) {
+      out.push([
+        r.employee_code, r.full_name, r.designation, r.phone,
+        (STATE_META[r.state] || STATE_META.not_in).label + (r.removed ? " (removed since)" : ""),
+        r.late ? "late" : "", r.in_at ? hhmm(r.in_at) : "", r.out_at ? hhmm(r.out_at) : "",
+        r.site_name, r.last_punch_date,
+      ]);
+    }
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([out.map((r) => r.map(csvCell).join(",")).join("\n")], { type: "text/csv" }));
+    a.download = `daily_attendance_${date}.csv`;
+    a.click();
+  };
 
   return (
     <div className="fade-in">
-      <div className="page-title">Today</div>
+      <div className="page-title">Daily Attendance</div>
       <div className="page-sub">
-        Live attendance board. Click anyone to see their full record.
-        {board && <> Tracking <strong>{board.enrolled}</strong> people using the portal (of {board.rosterActive} active employees).</>}
+        Everyone on the master list, and whether they punched{isToday ? " today" : " on this date"}. Click anyone to see their full record.
+        {c && (
+          <>
+            {" "}The master list has <strong>{c.master}</strong> active people, the same as the Hub:
+            {" "}<strong>{c.punched}</strong> punched, <strong>{c.not_in}</strong> not punched, {c.on_leave} on leave
+            {c.off ? <>, {c.off} on week off</> : null}, {c.exempt} who do not mark attendance
+            {c.joined_later ? <>, {c.joined_later} added after this date</> : null}.
+          </>
+        )}
       </div>
 
-      <div className="stat-row" style={{ gridTemplateColumns: "repeat(5,1fr)", marginBottom: 18 }}>
-        <div className="stat-card s1"><div className="stat-val">{c?.in ?? "—"}</div><div className="stat-lbl">In Now</div></div>
-        <div className="stat-card s3"><div className="stat-val">{c?.done ?? "—"}</div><div className="stat-lbl">Completed</div></div>
-        <div className="stat-card s4"><div className="stat-val">{c?.late ?? "—"}</div><div className="stat-lbl">Late</div></div>
-        <div className="stat-card s2"><div className="stat-val">{c?.not_in ?? "—"}</div><div className="stat-lbl">Not Punched</div></div>
-        <div className="stat-card s1"><div className="stat-val">{c?.on_leave ?? "—"}</div><div className="stat-lbl">On Leave</div></div>
+      <div className="stat-row" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", marginBottom: 18 }}>
+        <Stat tone="s3" value={c?.punched} label="Punched" note={c ? `${c.in} still in · ${c.done} completed` : ""} />
+        <Stat tone="s2" value={c?.not_in} label="Not Punched" note={c ? `of ${c.expected} expected` : ""} />
+        <Stat tone="s4" value={c?.late} label="Late" />
+        <Stat tone="s1" value={c?.on_leave} label="On Leave" />
+        <Stat tone="s1" value={c?.master} label="Master List" note={c ? `${c.exempt} do not mark attendance` : ""} />
       </div>
 
       <div className="card" style={{ marginBottom: 16, display: "flex", gap: 12, alignItems: "flex-end", flexWrap: "wrap" }}>
         <div className="form-field">
-          <label className="form-label">Date</label>
-          <input className="form-input" type="date" value={date} max={istDate()} onChange={(e) => setDate(e.target.value)} />
+          <label className="form-label" htmlFor="board-date">Date</label>
+          <input id="board-date" className="form-input" type="date" value={date} max={istDate()} onChange={(e) => e.target.value && setDate(e.target.value)} />
+        </div>
+        <div className="form-field" style={{ flex: 1, minWidth: 200 }}>
+          <label className="form-label" htmlFor="board-search">Find a person</label>
+          <input id="board-search" className="form-input" placeholder="Name, ID, phone or site…" value={search} onChange={(e) => setSearch(e.target.value)} />
         </div>
         <button className="btn-outline" onClick={load}>↻ Refresh</button>
-        {date !== istDate() && <button className="btn-ghost" onClick={() => setDate(istDate())}>Back to today</button>}
+        {!isToday && <button className="btn-ghost" onClick={() => setDate(istDate())}>Back to today</button>}
+        <button className="btn-outline" onClick={exportCSV} disabled={!board}>⬇ Download list</button>
       </div>
 
-      {loading ? (
+      {loading && !board ? (
         <div className="card" style={{ padding: 40, textAlign: "center", color: "#8a7e72" }}>Loading…</div>
-      ) : rows.length === 0 ? (
-        <div className="card" style={{ padding: 40, textAlign: "center", color: "#8a7e72" }}>No attendance activity for this date.</div>
+      ) : !groups ? (
+        <div className="card" style={{ padding: 40, textAlign: "center", color: "#8a7e72" }}>
+          The attendance board could not be loaded. Press Refresh to try again.
+        </div>
+      ) : shown === 0 ? (
+        <div className="card" style={{ padding: 40, textAlign: "center", color: "#8a7e72" }}>
+          {search ? "Nobody on the list matches that search." : "Nobody is on the master list."}
+        </div>
       ) : (
         <>
-          <Section title="Not punched in" hint="Nobody has a check-in for this date — the list to chase." rows={notIn} onOpen={setPerson} />
-          <Section title="Still checked in" hint="No check-out yet. Chase these at end of day." rows={stillIn} onOpen={setPerson} />
-          <Section title="Completed" rows={done} onOpen={setPerson} />
-          <Section title="On leave" rows={onLeave} onOpen={setPerson} />
+          <Section title="Not punched" date={date} onOpen={setPerson} rows={groups.not_in}
+            hint="Expected to punch and has not. Most recent punchers first; a red date means no punch for a week or more." />
+          <Section title="Still checked in" date={date} onOpen={setPerson} rows={groups.in}
+            hint="Punched in, no check-out yet." />
+          <Section title="Completed" date={date} onOpen={setPerson} rows={groups.done} />
+          <Section title="On leave" date={date} onOpen={setPerson} rows={groups.on_leave} />
+          <Section title="Week off / holiday" date={date} onOpen={setPerson} rows={groups.off} />
+          <Section title="Do not mark attendance" date={date} onOpen={setPerson} rows={groups.exempt}
+            hint="On the master list, but not expected to punch: directors, shared office logins, second logins. Change this in Employees → HR Settings." />
+          <Section title="Punched that day, removed since" date={date} onOpen={setPerson} rows={groups.removed}
+            hint="No longer on the master list. Not counted in the numbers above." />
         </>
       )}
 

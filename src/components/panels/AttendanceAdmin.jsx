@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from "react";
-import { fetchAttendance, fetchEmployees, updateAttendanceRecord, deleteAttendanceRecord } from "../../services/attendanceService.js";
+import { fetchAttendance, fetchEmployees, updateAttendanceRecord, deleteAttendanceRecord, fetchTodayBoard } from "../../services/attendanceService.js";
 import { useApp } from "../../context/AppContext.jsx";
 
 const STATUS_OPTS   = ["present", "late", "absent", "half_day", "on_leave"];
@@ -74,6 +74,32 @@ function SelfieModal({ url, name, onClose }) {
         </div>
         <img src={url} alt={name} style={{ width: "100%", borderRadius: 12, display: "block", marginTop: 8 }} />
       </div>
+    </div>
+  );
+}
+
+// This page is a log of punches, so it can only ever show people who punched.
+// The strip says how many of the master list have and have not punched today,
+// and links to Daily Attendance, which names them.
+function TodayStrip() {
+  const { ctx, setPanel } = useApp();
+  const [c, setC] = useState(null);
+  const isHrAdmin = !!ctx?.is_hr_admin;   // anyone else would get a count of only themselves
+  useEffect(() => {
+    if (!isHrAdmin) return;
+    let alive = true;
+    fetchTodayBoard().then((b) => { if (alive && b) setC(b.counts); }).catch(() => {});   // the strip is an extra; the log still works without it
+    return () => { alive = false; };
+  }, [isHrAdmin]);
+  if (!c) return null;
+  return (
+    <div className="card" style={{ marginBottom: 16, padding: "12px 16px", display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+      <div style={{ flex: "1 1 260px", fontSize: 13, color: "#5a5048" }}>
+        <strong style={{ color: "#1a1612" }}>Today:</strong> {c.punched} of {c.expected} expected people have punched
+        {" · "}<strong style={{ color: c.not_in ? "#dc2626" : "#16a34a" }}>{c.not_in} not punched</strong>
+        {c.on_leave ? ` · ${c.on_leave} on leave` : ""}
+      </div>
+      <button className="btn-outline" onClick={() => setPanel("today")}>See who has not punched →</button>
     </div>
   );
 }
@@ -154,6 +180,8 @@ export default function AttendanceAdmin() {
     <div className="fade-in">
       <div className="page-title">Attendance Records</div>
       <div className="page-sub">View and manage all employee attendance. Only admin can edit records.</div>
+
+      <TodayStrip />
 
       {/* Stats */}
       <div className="stat-row" style={{ gridTemplateColumns: "repeat(4,1fr)", marginBottom: 20 }}>

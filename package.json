@@ -13,7 +13,8 @@
     "assessment:verify-payload": "node scripts/verify-deploy-payload.mjs",
     "assessment:verify-live": "node scripts/verify-live-assessment.mjs",
     "attendance:import-gap": "node scripts/import-hsipl-gap.mjs",
-    "attendance:verify-office-team": "node scripts/verify-office-team-report.mjs"
+    "attendance:verify-office-team": "node scripts/verify-office-team-report.mjs",
+    "attendance:verify-daily-board": "node scripts/verify-daily-board.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.118.0",

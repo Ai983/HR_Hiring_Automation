@@ -58,7 +58,7 @@ export function buildNav({ badges = {}, canRegularize = false } = {}) {
       label: "Employee Management",
       blurb: "Attendance, leave, location and the employee master.",
       items: [
-        { id: "today",      panel: "today",      icon: "\u{1F4C6}", label: "Today" },
+        { id: "today",      panel: "today",      icon: "\u{1F4C6}", label: "Daily Attendance" },
         { id: "attendance", panel: "attendance", icon: "⏰",        label: "Attendance" },
         { id: "weekly",     panel: "weekly",     icon: "\u{1F5D3}", label: "Weekly Report" },
         { id: "monthly",    panel: "monthly",    icon: "\u{1F4CA}", label: "Monthly Report" },

@@ -1,4 +1,5 @@
 import { supabase } from "../supabaseClient.js";
+import { buildDailyBoard } from "./dailyBoard.js";
 
 // ─── EMPLOYEES ──────────────────────────────────────────────────────────────
 
@@ -41,6 +42,34 @@ export async function setEmployeeRoster(employeeId, roster) {
 
 export async function setEmployeeHomeSite(employeeId, home_site_id) {
   return upsertEmployeeProfile(employeeId, { home_site_id: home_site_id || null });
+}
+
+/** Whether this login is expected to mark attendance at all. Off for directors,
+ *  shared office logins and the second login of someone who punches on another
+ *  one — they stay on the master list but are never chased for a punch. */
+export async function setAttendanceRequired(employeeId, attendance_required) {
+  return upsertEmployeeProfile(employeeId, { attendance_required: !!attendance_required });
+}
+
+/** The two per-person facts the daily board and the Employees list need for
+ *  everyone at once. People with no profile row are simply absent (= defaults). */
+export async function fetchEmployeeProfiles() {
+  if (!supabase) return [];
+  const { data, error } = await supabase
+    .from("employee_profile")
+    .select("employee_id, attendance_required, works_sunday");
+  if (error) throw error;
+  return data || [];
+}
+
+/** Each person's most recent punch (any source, so the old Google Form import
+ *  counts). One grouped query on the server: doing this from the punch log
+ *  would mean paging thousands of rows past PostgREST's 1000-row cap. */
+export async function fetchLastPunches() {
+  if (!supabase) return [];
+  const { data, error } = await supabase.rpc("attendance_last_punch");
+  if (error) throw error;
+  return data || [];
 }
 
 /** Assign an access level: 'employee' | 'hr_admin' | 'super_admin'.
@@ -273,94 +302,27 @@ export function istDate(d = new Date()) {
   return new Date(d.getTime() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
 
-// attendance_day.day_status values that mean "approved away", vs "not a working
-// day at all". Both must be kept out of the not-punched list — chasing someone
-// for missing a punch on a Sunday is exactly the noise that kills a daily board.
-const LEAVE_DAY_STATUS = new Set(["sick", "casual", "emergency", "short_leave", "earned", "unpaid", "on_leave"]);
-const OFF_DAY_STATUS   = new Set(["week_off", "holiday"]);
-
 /**
- * Who is in, late, still out, and — the one the punch log can't answer —
- * who has not punched at all today.
- *
- * "Expected today" deliberately means *people already using the portal*
- * (anyone who punched in the last `windowDays`), NOT all 74 active employees.
- * The roster has no "enrolled in attendance" flag yet, so counting everyone
- * would bury the 12 real users under 60 colleagues who were never onboarded.
- * Callers get `enrolled` vs `rosterActive` so the UI can say which it means.
+ * The daily board: every active person on the master list, and whether they
+ * punched on `date`. The states and the reasons behind them are in dailyBoard.js;
+ * this only gathers the inputs.
  */
-export async function fetchTodayBoard(date = istDate(), { windowDays = 14 } = {}) {
+export async function fetchTodayBoard(date = istDate()) {
   if (!supabase) return null;
-
-  const since = istDate(new Date(Date.now() - windowDays * 86400000));
-  const [{ data: recent, error: rErr }, allDays, subjects] = await Promise.all([
-    supabase.from("attendance_day").select("subject_id, subject_kind, full_name, employee_code, department")
-      .eq("subject_kind", "employee")
-      .gte("work_date", since).lte("work_date", date),
+  const [employees, profiles, days, settings, holiday, lastPunches] = await Promise.all([
+    fetchEmployees(),
+    fetchEmployeeProfiles(),
     fetchAttendanceDays({ from: date, to: date }),
-    fetchAttendanceSubjects(),
+    fetchAttendanceSettings(),
+    supabase.from("holidays").select("holiday_date").eq("holiday_date", date).maybeSingle(),
+    fetchLastPunches(),
   ]);
-  if (rErr) throw rErr;
-
-  // Only hub employees belong on this board. hr.attendance_person entries
-  // (subject_kind 'roster') are the imported HSIPL names with no hub login —
-  // they cannot punch, so listing them would park them in "not punched"
-  // permanently and make the one actionable list useless.
-  const days = (allDays || []).filter((d) => d.subject_kind === "employee");
-
-  // Distinct people seen in the window — the set we expect a punch from.
-  const expected = new Map();
-  for (const r of recent || []) {
-    if (!expected.has(r.subject_id)) expected.set(r.subject_id, r);
-  }
-  const todayBy = new Map(days.map((d) => [d.subject_id, d]));
-  // Anyone punching for the first time today still belongs on the board.
-  for (const d of days) if (!expected.has(d.subject_id)) expected.set(d.subject_id, d);
-
-  const rows = [...expected.values()].map((p) => {
-    const d = todayBy.get(p.subject_id) || null;
-    // day_status carries the leave type directly (sick/casual/emergency/…), so
-    // don't rely on leave_type alone — it is null on some leave rows and those
-    // people would be reported as "not punched" on a day they were approved off.
-    let state;
-    if (d?.in_at) state = d.out_at ? "done" : "in";
-    else if (d?.leave_type || LEAVE_DAY_STATUS.has(d?.day_status)) state = "on_leave";
-    else if (OFF_DAY_STATUS.has(d?.day_status)) state = "off";   // Sunday / holiday
-    else state = "not_in";
-    return {
-      subject_id: p.subject_id,
-      full_name: p.full_name,
-      employee_code: p.employee_code,
-      department: p.department,
-      state,                                   // not_in | in | done | on_leave
-      late: d?.day_status === "late",
-      in_at: d?.in_at ?? null,
-      out_at: d?.out_at ?? null,
-      worked_minutes: d?.worked_minutes ?? null,
-      ot_minutes: d?.ot_minutes ?? null,
-      site_name: d?.site_name ?? null,
-      flagged: d?.any_unverified === true,
-      leave_type: d?.leave_type ?? null,
-      day_status: d?.day_status ?? null,
-    };
-  })
-    .filter((r) => r.state !== "off")   // week-offs/holidays are not a to-do list
-    .sort((a, b) => (a.in_at || "9").localeCompare(b.in_at || "9") || String(a.full_name).localeCompare(String(b.full_name)));
-
-  return {
-    date,
-    rows,
-    enrolled: rows.length,
-    rosterActive: (subjects || []).filter((s) => s.subject_kind === "employee").length,
-    counts: {
-      in:       rows.filter((r) => r.state === "in").length,
-      done:     rows.filter((r) => r.state === "done").length,
-      not_in:   rows.filter((r) => r.state === "not_in").length,
-      on_leave: rows.filter((r) => r.state === "on_leave").length,
-      late:     rows.filter((r) => r.late).length,
-      flagged:  rows.filter((r) => r.flagged).length,
-    },
-  };
+  if (holiday.error) throw holiday.error;
+  return buildDailyBoard({
+    date, employees, profiles, days, lastPunches,
+    weekendDows: settings?.weekend_dows ?? [0],
+    isHoliday: !!holiday.data,
+  });
 }
 
 /** Everyone attendance can be recorded for: hub employees + HR-roster people. */
