@@ -161,6 +161,64 @@ export async function fetchEveryone({ days = 30 } = {}) {
   });
 }
 
+// ─── DAY: each person's location for the Daily Attendance page ───────────────
+//
+// Returns a Map: employee id -> { state, site_name, seen_at, source, accuracy, place }.
+//   today      -> the last known location of each person (looks back 30 days)
+//   a past day -> the last location recorded on that day (India time)
+// A person with nothing is simply not in the Map.
+
+const describe = (n, p) => {
+  const off = n.site_name === "GPS_OFF" || n.latitude == null;
+  return {
+    state: off ? "off" : n.site_name === "Outside" ? "outside" : "site",
+    site_name: n.site_name,
+    seen_at: n.captured_at,
+    source: n.source || "attendance",
+    accuracy: off ? null : n.accuracy,
+    place: p ? { latitude: p.latitude, longitude: p.longitude, site_name: p.site_name, captured_at: p.captured_at } : null,
+  };
+};
+
+export async function fetchDayLocations(date, { isToday = false } = {}) {
+  const out = new Map();
+  if (!supabase) return out;
+
+  if (isToday) {
+    const [last, lastPlace] = await Promise.all([
+      supabase.rpc("location_latest", { p_days: 30, p_with_position: false }),
+      supabase.rpc("location_latest", { p_days: 30, p_with_position: true }),
+    ]);
+    if (last.error) throw last.error;
+    if (lastPlace.error) throw lastPlace.error;
+    const placed = new Map((lastPlace.data || []).map((r) => [r.employee_id, r]));
+    for (const n of last.data || []) out.set(n.employee_id, describe(n, placed.get(n.employee_id) || null));
+    return out;
+  }
+
+  // A past day: read that day's rows newest first, a page at a time (the API gives
+  // at most 1000 rows per request), and keep the newest row per person.
+  const newest = new Map();
+  const placed = new Map();
+  for (let page = 0; page < 10; page++) {
+    const { data, error } = await supabase
+      .from("location_tracking")
+      .select("employee_id, captured_at, latitude, longitude, accuracy, site_name, source")
+      .gte("captured_at", `${date}T00:00:00+05:30`)
+      .lte("captured_at", `${date}T23:59:59.999+05:30`)
+      .order("captured_at", { ascending: false })
+      .range(page * 1000, page * 1000 + 999);
+    if (error) throw error;
+    for (const r of data || []) {
+      if (!newest.has(r.employee_id)) newest.set(r.employee_id, r);
+      if (r.latitude != null && !placed.has(r.employee_id)) placed.set(r.employee_id, r);
+    }
+    if (!data || data.length < 1000) break;
+  }
+  for (const [id, n] of newest) out.set(id, describe(n, placed.get(id) || null));
+  return out;
+}
+
 // ─── TIMELINE: one employee's day + teleport/spoof detector ──────────────────
 
 const SUSPICIOUS_KMH = 120;
