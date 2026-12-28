@@ -116,6 +116,51 @@ export async function fetchLatest({ horizonDays = 7, staleMinutes = 15 } = {}) {
   return [...seen.values()];
 }
 
+// ─── EVERYONE: one row per active person, with or without a location ─────────
+//
+// The other screens only show people who sent a point lately. This one starts from
+// the staff list, so a person whose location is off, or who never opened the Hub,
+// is on the page too and cannot be missed.
+
+export async function fetchEveryone({ days = 30 } = {}) {
+  const [emps, last, lastPlace] = await Promise.all([
+    supabase.from("employees").select("id, employee_code, full_name, department, designation").eq("is_active", true).order("full_name", { ascending: true }),
+    // newest row per person, including "location off" rows
+    supabase.rpc("location_latest", { p_days: days, p_with_position: false }),
+    // newest row per person that has a real position
+    supabase.rpc("location_latest", { p_days: days, p_with_position: true }),
+  ]);
+  if (emps.error) throw emps.error;
+  if (last.error) throw last.error;
+  if (lastPlace.error) throw lastPlace.error;
+
+  const newest = new Map((last.data || []).map((r) => [r.employee_id, r]));
+  const placed = new Map((lastPlace.data || []).map((r) => [r.employee_id, r]));
+  const now = Date.now();
+  const dayStart = new Date(); dayStart.setHours(0, 0, 0, 0);
+
+  return (emps.data || []).map((e) => {
+    const n = newest.get(e.id) || null;
+    const p = placed.get(e.id) || null;
+    const off = !!n && (n.site_name === "GPS_OFF" || n.latitude == null);
+    const seenAt = n ? new Date(n.captured_at).getTime() : null;
+    return {
+      ...e,
+      // "never" = nothing in the window, "off" = the phone has location switched off for the Hub,
+      // "outside" = away from every company site, "site" = at a company site
+      state: !n ? "never" : off ? "off" : n.site_name === "Outside" ? "outside" : "site",
+      seen_at: n ? n.captured_at : null,
+      minutes_ago: seenAt == null ? null : Math.max(0, Math.round((now - seenAt) / 60000)),
+      today: seenAt != null && seenAt >= dayStart.getTime(),
+      site_name: n ? n.site_name : null,
+      source: n ? n.source || "attendance" : null,
+      accuracy: !off && n ? n.accuracy : null,
+      // where the person was last really seen (for a person whose location is off now, this is older)
+      place: p ? { latitude: p.latitude, longitude: p.longitude, site_name: p.site_name, captured_at: p.captured_at, address: p.address } : null,
+    };
+  });
+}
+
 // ─── TIMELINE: one employee's day + teleport/spoof detector ──────────────────
 
 const SUSPICIOUS_KMH = 120;

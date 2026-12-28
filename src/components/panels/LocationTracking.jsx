@@ -1,11 +1,12 @@
 import { useState, useEffect, useCallback } from "react";
-import { fetchLive, fetchLatest, fetchTimeline, fetchTrackedEmployees, fetchSiteRings, fetchSiteDwell } from "../../services/locationService.js";
+import { fetchEveryone, fetchLive, fetchLatest, fetchTimeline, fetchTrackedEmployees, fetchSiteRings, fetchSiteDwell } from "../../services/locationService.js";
 import { useApp } from "../../context/AppContext.jsx";
 import TeamMap from "../location/TeamMap.jsx";
 import RouteMap from "../location/RouteMap.jsx";
 import { fetchOutOfSite } from "../../services/attendanceService.js";
 
 const TABS = [
+  { id: "everyone",  label: "Everyone" },
   { id: "live",      label: "Live" },
   { id: "map",       label: "Team Map" },
   { id: "sitetime",  label: "Site Time" },
@@ -18,6 +19,196 @@ function fmtAgo(mins) {
   if (mins < 60) return `${mins} min ago`;
   const h = Math.floor(mins / 60);
   return `${h}h ${mins % 60}m ago`;
+}
+
+// ─── EVERYONE TAB (each active person: where they are, or why there is nothing) ─
+
+const STATE = {
+  site:    { label: "At a site",       color: "#16a34a" },
+  outside: { label: "Outside sites",   color: "#b45309" },
+  off:     { label: "Location off",    color: "#dc2626" },
+  never:   { label: "No location yet", color: "#8a7e72" },
+};
+const FILTERS = [
+  { id: "all",     label: "All",             test: () => true },
+  { id: "today",   label: "Seen today",      test: (r) => r.today && r.state !== "off" },
+  { id: "off",     label: "Location off",    test: (r) => r.state === "off" },
+  { id: "old",     label: "Not seen today",  test: (r) => r.state !== "never" && r.state !== "off" && !r.today },
+  { id: "never",   label: "No location yet", test: (r) => r.state === "never" },
+];
+const fmtWhen = (iso) => new Date(iso).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+// the calendar day here in India, not the UTC day (they differ before 5:30 am)
+const localDay = (iso) => { const d = new Date(iso); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
+const mapLink = (p) => `https://maps.google.com/?q=${p.latitude},${p.longitude}`;
+
+// true on a phone-width screen: the list is shown as cards there, a wide table does not fit
+function useNarrow() {
+  const query = "(max-width: 720px)";
+  const [narrow, setNarrow] = useState(() => window.matchMedia(query).matches);
+  useEffect(() => {
+    const m = window.matchMedia(query);
+    const on = () => setNarrow(m.matches);
+    m.addEventListener("change", on);
+    return () => m.removeEventListener("change", on);
+  }, []);
+  return narrow;
+}
+
+function EveryoneTab({ onRoute }) {
+  const { showToast } = useApp();
+  const narrow = useNarrow();
+  const [rows, setRows] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [filter, setFilter] = useState("all");
+  const [q, setQ] = useState("");
+
+  const load = useCallback(async (quiet) => {
+    if (!quiet) setLoading(true);
+    try { setRows(await fetchEveryone({ days: 30 })); }
+    catch { if (!quiet) showToast("Failed to load locations."); }
+    finally { setLoading(false); }
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    load(false);
+    const iv = setInterval(() => load(true), 60000);
+    return () => clearInterval(iv);
+  }, [load]);
+
+  if (loading) return <div style={{ padding: 40, textAlign: "center", color: "#8a7e72" }}>Loading…</div>;
+
+  const text = q.trim().toLowerCase();
+  const active = FILTERS.find((f) => f.id === filter) || FILTERS[0];
+  // newest first; people with nothing at the end
+  const shown = rows
+    .filter((r) => active.test(r))
+    .filter((r) => !text || `${r.full_name} ${r.employee_code} ${r.department || ""} ${r.site_name || ""}`.toLowerCase().includes(text))
+    .sort((a, b) => (a.minutes_ago ?? Infinity) - (b.minutes_ago ?? Infinity) || a.full_name.localeCompare(b.full_name));
+
+  return (
+    <div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 12 }}>
+        {FILTERS.map((f) => {
+          const n = rows.filter(f.test).length;
+          const on = f.id === filter;
+          return (
+            <button key={f.id} onClick={() => setFilter(f.id)}
+              style={{ padding: "6px 12px", borderRadius: 20, fontSize: 12, fontWeight: 700, cursor: "pointer",
+                border: on ? "1px solid #1a1612" : "1px solid #e8e2d9", background: on ? "#1a1612" : "#fff", color: on ? "#fff" : "#5a5048" }}>
+              {f.label} · {n}
+            </button>
+          );
+        })}
+        <input className="form-input" placeholder="Search name, code, team or site" value={q} onChange={(e) => setQ(e.target.value)}
+          style={narrow ? { flex: "1 1 100%", minWidth: 0 } : { flex: "1 1 200px", minWidth: 0, maxWidth: 320, marginLeft: "auto" }} />
+      </div>
+
+      <div style={{ fontSize: 12, color: "#8a7e72", marginBottom: 10 }}>
+        Location is read while a person has the Hub or the chat open on their screen, and at every attendance punch.
+        A closed app or a locked phone sends nothing. This list refreshes every minute.
+      </div>
+
+      {narrow && (
+        <div style={{ display: "grid", gap: 8 }}>
+          {shown.map((r) => {
+            const st = STATE[r.state];
+            const fresh = r.minutes_ago != null && r.minutes_ago <= 15 && r.state !== "off";
+            return (
+              <div key={r.id} className="card" style={{ padding: 12, borderLeft: `4px solid ${st.color}` }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 700, fontSize: 14, color: "#1a1612" }}>{r.full_name}</div>
+                    <div style={{ fontSize: 11, color: "#8a7e72" }}>{r.employee_code}{r.department ? ` · ${r.department}` : ""}</div>
+                  </div>
+                  <span style={{ padding: "2px 9px", borderRadius: 12, fontSize: 11, fontWeight: 700, color: st.color, background: `${st.color}1a`, textAlign: "right", flexShrink: 1, minWidth: 0 }}>
+                    {r.state === "site" ? r.site_name : st.label}
+                  </span>
+                </div>
+                {r.seen_at && (
+                  <div style={{ marginTop: 8, fontSize: 12, color: "#5a5048" }}>
+                    <span style={{ fontWeight: 700, color: fresh ? "#16a34a" : "#1a1612" }}>{fresh ? "● " : ""}{fmtAgo(r.minutes_ago)}</span>
+                    {" · "}{fmtWhen(r.seen_at)}{r.accuracy != null ? ` · ±${Math.round(r.accuracy)} m` : ""}
+                    {" · "}{r.source === "hub" ? "Hub / chat" : "Attendance"}
+                  </div>
+                )}
+                {r.state === "off" && r.place && (
+                  <div style={{ fontSize: 11, color: "#8a7e72", marginTop: 4 }}>
+                    last place: {r.place.site_name === "Outside" ? "outside sites" : r.place.site_name}, {fmtWhen(r.place.captured_at)}
+                  </div>
+                )}
+                {r.seen_at && (
+                  <div style={{ marginTop: 8, display: "flex", gap: 16, fontSize: 12 }}>
+                    {r.place && <a href={mapLink(r.place)} target="_blank" rel="noreferrer" style={{ color: "#0a66c2", textDecoration: "none" }}>📍 Open in Maps</a>}
+                    <button className="btn-ghost" onClick={() => onRoute(r.id, localDay(r.seen_at))} style={{ fontSize: 12, fontWeight: 700, color: "#b45309", padding: 0 }}>Day route</button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+          {shown.length === 0 && <div style={{ padding: 30, textAlign: "center", color: "#8a7e72" }}>Nobody matches.</div>}
+        </div>
+      )}
+
+      {!narrow && <div className="card" style={{ padding: 0, overflow: "auto" }}>
+        <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 760 }}>
+          <thead><tr style={{ background: "#faf8f5" }}>
+            {["Person", "Now", "Last seen", "From", "Map", "Day route"].map((h) => (
+              <th key={h} style={{ padding: "10px 13px", textAlign: "left", fontSize: 10, fontWeight: 700,
+                textTransform: "uppercase", letterSpacing: ".4px", color: "#8a7e72", borderBottom: "1px solid #e8e2d9" }}>{h}</th>
+            ))}
+          </tr></thead>
+          <tbody>
+            {shown.map((r) => {
+              const st = STATE[r.state];
+              const fresh = r.minutes_ago != null && r.minutes_ago <= 15 && r.state !== "off";
+              return (
+                <tr key={r.id} style={{ borderBottom: "1px solid #f0ece5" }}>
+                  <td style={{ padding: "9px 13px", fontSize: 13 }}>
+                    <div style={{ fontWeight: 600, color: "#1a1612" }}>{r.full_name}</div>
+                    <div style={{ fontSize: 11, color: "#8a7e72" }}>{r.employee_code}{r.department ? ` · ${r.department}` : ""}</div>
+                  </td>
+                  <td style={{ padding: "9px 13px", fontSize: 12 }}>
+                    <span style={{ padding: "2px 9px", borderRadius: 20, fontSize: 11, fontWeight: 700, color: st.color, background: `${st.color}1a`, whiteSpace: "nowrap" }}>
+                      {r.state === "site" ? r.site_name : st.label}
+                    </span>
+                    {r.state === "off" && r.place && (
+                      <div style={{ fontSize: 11, color: "#8a7e72", marginTop: 4 }}>
+                        last place: {r.place.site_name === "Outside" ? "outside sites" : r.place.site_name}, {fmtWhen(r.place.captured_at)}
+                      </div>
+                    )}
+                  </td>
+                  <td style={{ padding: "9px 13px", fontSize: 12, color: "#5a5048", whiteSpace: "nowrap" }}>
+                    {r.seen_at ? (
+                      <>
+                        <span style={{ fontWeight: 700, color: fresh ? "#16a34a" : "#1a1612" }}>{fresh ? "● " : ""}{fmtAgo(r.minutes_ago)}</span>
+                        <div style={{ fontSize: 11, color: "#8a7e72" }}>{fmtWhen(r.seen_at)}{r.accuracy != null ? ` · ±${Math.round(r.accuracy)} m` : ""}</div>
+                      </>
+                    ) : "—"}
+                  </td>
+                  <td style={{ padding: "9px 13px", fontSize: 12, color: "#5a5048" }}>
+                    {r.source === "hub" ? "Hub / chat" : r.source ? "Attendance" : "—"}
+                  </td>
+                  <td style={{ padding: "9px 13px", fontSize: 12 }}>
+                    {r.place
+                      ? <a href={mapLink(r.place)} target="_blank" rel="noreferrer" style={{ color: "#0a66c2", textDecoration: "none", whiteSpace: "nowrap" }}>📍 open</a>
+                      : "—"}
+                  </td>
+                  <td style={{ padding: "9px 13px", fontSize: 12 }}>
+                    {r.seen_at
+                      ? <button className="btn-ghost" onClick={() => onRoute(r.id, localDay(r.seen_at))} style={{ fontSize: 12, fontWeight: 700, color: "#b45309", padding: "2px 6px" }}>View</button>
+                      : "—"}
+                  </td>
+                </tr>
+              );
+            })}
+            {shown.length === 0 && (
+              <tr><td colSpan={6} style={{ padding: 30, textAlign: "center", color: "#8a7e72" }}>Nobody matches.</td></tr>
+            )}
+          </tbody>
+        </table>
+      </div>}
+    </div>
+  );
 }
 
 // ─── LIVE TAB ────────────────────────────────────────────────────────────────
@@ -109,17 +300,17 @@ function MapTab() {
 
 // ─── TIMELINE TAB ────────────────────────────────────────────────────────────
 
-function TimelineTab() {
+function TimelineTab({ startWith }) {
   const { showToast } = useApp();
   const [emps, setEmps]   = useState([]);
-  const [empId, setEmpId] = useState("");
-  const [date, setDate]   = useState(() => new Date().toISOString().slice(0, 10));
+  const [empId, setEmpId] = useState(startWith?.empId || "");
+  const [date, setDate]   = useState(() => startWith?.date || new Date().toISOString().slice(0, 10));
   const [geos, setGeos]   = useState([]);
   const [data, setData]   = useState(null);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    fetchTrackedEmployees().then((e) => { setEmps(e); if (e[0]) setEmpId(e[0].id); }).catch(() => {});
+    fetchTrackedEmployees().then((e) => { setEmps(e); if (e[0]) setEmpId((cur) => (cur && e.some((x) => x.id === cur) ? cur : e[0].id)); }).catch(() => {});
     fetchSiteRings().then(setGeos).catch(() => {});
   }, []);
 
@@ -358,23 +549,24 @@ function SiteTimeTab() {
 // ─── MAIN ────────────────────────────────────────────────────────────────────
 
 export default function LocationTracking() {
-  const [tab, setTab] = useState("live");
+  const [tab, setTab] = useState("everyone");
+  const [route, setRoute] = useState(null); // { empId, date } chosen on the Everyone tab
 
   return (
     <div className="fade-in">
       <div className="page-title">Location Tracking</div>
-      <div className="page-sub">Live positions, team map, and per-employee daily route for tracked (field) staff.</div>
+      <div className="page-sub">Where each person is: everyone in one list, live positions, team map and the daily route.</div>
 
-      <div style={{ display: "flex", gap: 4, marginBottom: 16, borderBottom: "1px solid #e8e2d9" }}>
+      <div style={{ display: "flex", gap: 4, marginBottom: 16, borderBottom: "1px solid #e8e2d9", overflowX: "auto" }}>
         {TABS.map((t) => (
           <button
             key={t.id}
-            onClick={() => setTab(t.id)}
+            onClick={() => { setRoute(null); setTab(t.id); }}
             className="btn-ghost"
             style={{
               padding: "10px 18px", fontSize: 13, fontWeight: 700,
               borderBottom: tab === t.id ? "2px solid #e8a24a" : "2px solid transparent",
-              color: tab === t.id ? "#1a1612" : "#8a7e72", borderRadius: 0,
+              color: tab === t.id ? "#1a1612" : "#8a7e72", borderRadius: 0, whiteSpace: "nowrap", flexShrink: 0,
             }}
           >
             {t.label}
@@ -382,11 +574,12 @@ export default function LocationTracking() {
         ))}
       </div>
 
+      {tab === "everyone" && <EveryoneTab onRoute={(empId, date) => { setRoute({ empId, date }); setTab("timeline"); }} />}
       {tab === "live"     && <LiveTab />}
       {tab === "map"      && <MapTab />}
       {tab === "sitetime"  && <SiteTimeTab />}
       {tab === "outofsite" && <OutOfSiteTab />}
-      {tab === "timeline" && <TimelineTab />}
+      {tab === "timeline" && <TimelineTab startWith={route} />}
     </div>
   );
 }
