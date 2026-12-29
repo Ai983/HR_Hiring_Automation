@@ -325,6 +325,34 @@ export async function fetchTodayBoard(date = istDate()) {
   });
 }
 
+/**
+ * Where each person marked attendance on a day (India time).
+ * Returns a Map: employee id -> { in, out } = the first check-in and the last
+ * check-out made on the attendance page that day. Days HR filled in by hand or
+ * imported from the old form have no place, so they are left out.
+ */
+export async function fetchDayPunchPlaces(date) {
+  const out = new Map();
+  if (!supabase) return out;
+  const { data, error } = await supabase
+    .from("attendance")
+    .select("employee_id, type, recorded_at, latitude, longitude, accuracy, address, site_name, site_match, site_distance_m, source")
+    .gte("recorded_at", `${date}T00:00:00+05:30`)
+    .lte("recorded_at", `${date}T23:59:59.999+05:30`)
+    .eq("source", "portal")
+    .not("employee_id", "is", null)
+    .order("recorded_at", { ascending: true })
+    .limit(1000);
+  if (error) throw error;
+  for (const r of data || []) {
+    const p = out.get(r.employee_id) || { in: null, out: null };
+    if (r.type === "check_in" && !p.in) p.in = r;
+    if (r.type === "check_out") p.out = r;
+    out.set(r.employee_id, p);
+  }
+  return out;
+}
+
 /** Everyone attendance can be recorded for: hub employees + HR-roster people. */
 export async function fetchAttendanceSubjects() {
   if (!supabase) return [];

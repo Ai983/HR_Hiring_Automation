@@ -1,12 +1,14 @@
 // ============================================================
-// attendance-punch — server-authoritative punch + geofence enforcement.
+// attendance-punch — server-authoritative punch + site check.
 // The browser cannot be trusted to self-certify "inside", so the real
-// inside/outside decision runs here with the service-role key.
+// decision runs here with the service-role key.
+// Since 28 Dec 2026 a punch is never refused for the place. It is flagged only
+// when the phone is at no company site (resolveSite in _shared/geofence.ts).
 // Plan: LOCATION-TRACKING-HIREFLOW-PLAN.md §5
 // ============================================================
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { evaluateGeofence, DEFAULT_GEO_SETTINGS, haversine } from "../_shared/geofence.ts";
+import { evaluateGeofence, resolveSite, DEFAULT_GEO_SETTINGS } from "../_shared/geofence.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -126,60 +128,30 @@ Deno.serve(async (req) => {
       );
     }
 
-    // ── 2b. Picked-site gate. The employee declares the site they are at; their
-    // GPS must match it. We only ever BLOCK against a coordinate we trust
-    // (geocode_confidence 'verified' — an admin-set/confirmed pin). An unverified
-    // or uncalibrated site is cross-checked and flagged, never blocked. A site
-    // with no coordinates yet self-calibrates from the first precise fix.
-    const SITE_BLOCK_BUFFER = 75; // metres of slack past the padded radius before we reject
-    let pickedSite:
-      | { id: string; name: string; latitude: number | null; longitude: number | null; radius_meters: number; geocode_confidence: string | null }
-      | null = null;
-    let siteMatch: string | null = null;
-    let siteDistance: number | null = null;
+    // ── 2b. Where is the phone? (rule since 28 Dec 2026, see _shared/geofence.ts)
+    // The employee says which site they are at. People work at different sites on
+    // different days, so the punch is never refused. It is flagged only when the
+    // phone is at NO company site. If the phone is at another company site than
+    // the one chosen, the punch is saved against the site the phone is at.
+    const pickedSite = site_id ? ((sites ?? []).find((s) => s.id === site_id) ?? null) : null;
+    const where = resolveSite(latitude, longitude, accuracy, pickedSite, sites ?? [], DEFAULT_GEO_SETTINGS);
+    const punchSite = where.site ?? pickedSite;
+    let siteMatch: string | null = pickedSite || where.moved ? where.match : null;
+    const siteDistance: number | null = where.distance;
 
-    if (site_id) pickedSite = (sites ?? []).find((s) => s.id === site_id) ?? null;
-
-    if (pickedSite) {
-      const rawAcc = typeof accuracy === "number" && accuracy > 0 ? accuracy : DEFAULT_GEO_SETTINGS.ceiling;
-      const slack = Math.min(Math.max(rawAcc, DEFAULT_GEO_SETTINGS.floor), DEFAULT_GEO_SETTINGS.ceiling);
-      const goodFix = rawAcc <= DEFAULT_GEO_SETTINGS.trust;
-      const radius = pickedSite.radius_meters ?? 200;
-
-      if (latitude == null || longitude == null) {
-        siteMatch = "no_gps";
-      } else if (pickedSite.latitude == null || pickedSite.longitude == null) {
-        // Seed the site centre from the first precise punch (approx until an admin
-        // verifies it on the map). Guarded on latitude is null to avoid races.
-        if (goodFix) {
-          await supabase.from("sites").update({
-            latitude, longitude,
-            geocode_confidence: "approx",
-            geocode_provider: "calibrated",
-            geocoded_at: new Date().toISOString(),
-          }).eq("id", pickedSite.id).is("latitude", null);
-          siteMatch = "calibrated";
-        } else {
-          siteMatch = "no_coords";
-        }
-      } else {
-        siteDistance = Math.round(haversine(latitude, longitude, pickedSite.latitude, pickedSite.longitude));
-        const outsideBy = siteDistance - slack - radius; // >0 ⇒ beyond the padded edge
-        if (outsideBy <= 0) {
-          siteMatch = "ok";
-        } else if (pickedSite.geocode_confidence === "verified" && goodFix && outsideBy > SITE_BLOCK_BUFFER) {
-          return json({
-            error: `You are about ${siteDistance} m from ${pickedSite.name} (allowed ${radius} m). ` +
-                   `Please check in from the site.`,
-            decision: "site_mismatch",
-            site_name: pickedSite.name,
-            site_distance_m: siteDistance,
-          }, 400);
-        } else {
-          siteMatch = goodFix ? "mismatch" : "weak";
-        }
-      }
+    // A chosen site that has no map pin yet gets one from the first precise punch
+    // (approx until an admin confirms it on the map). Guarded on latitude is null
+    // so two people punching together cannot set it twice.
+    if (pickedSite && where.match === "no_coords" && where.goodFix) {
+      await supabase.from("sites").update({
+        latitude, longitude,
+        geocode_confidence: "approx",
+        geocode_provider: "calibrated",
+        geocoded_at: new Date().toISOString(),
+      }).eq("id", pickedSite.id).is("latitude", null);
+      siteMatch = "calibrated";
     }
+    const atASite = siteMatch === "ok" || siteMatch === "calibrated";
 
     // ── 3. Build the attendance row (keeps existing row-per-event shape) ──
     // Late cutoff follows Attendance Setup. A failed read must not silently
@@ -205,16 +177,20 @@ Deno.serve(async (req) => {
       address: address ?? null,
       selfie_url: selfie_url ?? null,
       status,
-      // what the employee chose
-      site_ref: pickedSite?.id ?? null,
-      site_name: pickedSite?.name ?? (geo ? (geo.matchedSite ?? "Outside") : null),
+      // the site the punch belongs to: where the phone is, else what the employee chose
+      site_ref: punchSite?.id ?? null,
+      site_name: punchSite?.name ?? (geo ? (geo.matchedSite ?? "Outside") : null),
       site_match: siteMatch,
       site_distance_m: siteDistance,
-      // nearest authorised site the GPS actually fell in (advisory)
-      site_id: geo?.matchedSiteId ?? null,
+      // the company site the phone is in, when it is in one (advisory)
+      site_id: siteMatch === "ok" ? (punchSite?.id ?? null) : (geo?.matchedSiteId ?? null),
       location_verified: siteMatch === null ? true : siteMatch === "ok",
       source: "portal",
     };
+    // HR sees this in the punch log's notes, so the person's own choice is not lost.
+    if (where.moved && pickedSite && punchSite) {
+      record.admin_notes = `Chose "${pickedSite.name}"; the phone was at "${punchSite.name}", so it is saved there.`;
+    }
 
     const { error: insErr } = await supabase.from("attendance").insert(record);
     if (insErr) return json({ error: "Failed to save attendance.", details: insErr.message }, 500);
@@ -227,7 +203,8 @@ Deno.serve(async (req) => {
         longitude,
         accuracy: accuracy ?? null,
         address: address ?? null,
-        site_name: (record.site_name as string) ?? null,
+        // the place the phone is at, not the place that was chosen
+        site_name: atASite ? ((record.site_name as string) ?? null) : "Outside",
       });
     }
 
@@ -237,6 +214,18 @@ Deno.serve(async (req) => {
         ? (status === "late" ? "Checked in (marked late)." : "Checked in.")
         : "Checked out.";
 
+    // One short line for the employee about the location, or nothing to say.
+    const note =
+      where.moved && pickedSite && punchSite
+        ? `Saved at ${punchSite.name}, where your phone is (you chose ${pickedSite.name}).`
+      : siteMatch === "mismatch"
+        ? "Your phone is not at any company site. Recorded and flagged for review."
+      : siteMatch === "no_gps"
+        ? "Your phone gave no location. Recorded and flagged for review. Please turn location on."
+      : siteMatch === "weak"
+        ? "Your phone's location was too vague to confirm the site. Recorded and flagged for review."
+      : null;
+
     return json({
       ok: true,
       type,
@@ -244,12 +233,10 @@ Deno.serve(async (req) => {
       site_name: record.site_name,
       site_match: siteMatch,
       site_distance_m: siteDistance,
+      site_moved: where.moved,
       location_verified: verified,
-      message: siteMatch === "mismatch"
-        ? `${message} Your GPS is about ${siteDistance} m from ${pickedSite?.name} — recorded and flagged for review.`
-        : verified
-          ? message
-          : `${message} Location unconfirmed — recorded and flagged for review.`,
+      note,
+      message: note ? `${message} ${note}` : message,
     }, 201);
   } catch (e) {
     return json({ error: e instanceof Error ? e.message : String(e) }, 500);

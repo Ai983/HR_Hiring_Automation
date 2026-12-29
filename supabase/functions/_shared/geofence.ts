@@ -161,3 +161,86 @@ export function evaluateGeofence(
     accuracyUsed: Math.round(acc),
   };
 }
+
+// ─── Which company site is this phone at? (attendance rule since 28 Dec 2026) ───
+//
+// People work at different sites on different days, so a punch is never refused
+// and never flagged only because the person chose another site than usual.
+//
+//   - phone at the site the person chose            -> "ok"
+//   - phone at ANOTHER company site                 -> "ok", saved against that site (moved = true)
+//   - phone at no company site, precise fix          -> "mismatch"  (the only real flag)
+//   - phone at no company site, vague fix            -> "weak"
+//   - the chosen site has no map pin yet             -> "no_coords" (the caller may set the pin from this punch)
+//   - the phone gave no location                     -> "no_gps"
+//
+// The chosen site gets the full benefit of a vague fix (as before). Another site is
+// only accepted on a tighter check, so a vague fix cannot land on a neighbour by accident.
+
+export interface SitePin {
+  id: string;
+  name: string;
+  latitude: number | null;
+  longitude: number | null;
+  radius_meters: number | null;
+}
+
+export interface SiteDecision {
+  match: "ok" | "mismatch" | "weak" | "no_coords" | "no_gps";
+  /** The site the punch belongs to: where the phone is, else the one chosen. */
+  site: SitePin | null;
+  /** True when the phone is at a company site other than the one chosen. */
+  moved: boolean;
+  /** Metres from the centre of `site`. Null without a location or a pin. */
+  distance: number | null;
+  /** True when the fix was precise enough to trust. */
+  goodFix: boolean;
+}
+
+export function resolveSite(
+  lat: number | null | undefined,
+  lng: number | null | undefined,
+  accuracy: number | null | undefined,
+  picked: SitePin | null,
+  sites: SitePin[],
+  settings: GeoSettings = DEFAULT_GEO_SETTINGS,
+): SiteDecision {
+  if (typeof lat !== "number" || typeof lng !== "number") {
+    return { match: "no_gps", site: picked, moved: false, distance: null, goodFix: false };
+  }
+  const rawAcc = typeof accuracy === "number" && accuracy > 0 ? accuracy : settings.ceiling;
+  const slack = Math.min(Math.max(rawAcc, settings.floor), settings.ceiling);
+  const goodFix = rawAcc <= settings.trust;
+  const hasPin = (s: SitePin | null): s is SitePin =>
+    !!s && typeof s.latitude === "number" && typeof s.longitude === "number";
+  const metres = (s: SitePin) => haversine(lat, lng, s.latitude as number, s.longitude as number);
+  const ring = (s: SitePin) => s.radius_meters ?? 200;
+
+  // 1. At the site the person chose?
+  let pickedDistance: number | null = null;
+  if (hasPin(picked)) {
+    pickedDistance = Math.round(metres(picked));
+    if (pickedDistance - slack - ring(picked) <= 0) {
+      return { match: "ok", site: picked, moved: false, distance: pickedDistance, goodFix };
+    }
+  }
+
+  // 2. At another company site? The nearest one whose ring the phone is in.
+  const tight = Math.min(slack, settings.trust);
+  let other: SitePin | null = null;
+  let otherDistance = Infinity;
+  for (const s of sites ?? []) {
+    if (!hasPin(s) || (picked && s.id === picked.id)) continue;
+    const d = metres(s);
+    if (d - tight - ring(s) <= 0 && d < otherDistance) { other = s; otherDistance = d; }
+  }
+  if (other) {
+    return { match: "ok", site: other, moved: true, distance: Math.round(otherDistance), goodFix };
+  }
+
+  // 3. At no company site.
+  if (picked && !hasPin(picked)) {
+    return { match: "no_coords", site: picked, moved: false, distance: null, goodFix };
+  }
+  return { match: goodFix ? "mismatch" : "weak", site: picked, moved: false, distance: pickedDistance, goodFix };
+}

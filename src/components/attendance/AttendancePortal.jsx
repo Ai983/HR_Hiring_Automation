@@ -4,7 +4,7 @@ import { signIn, signOut, getSession, fetchContext, consumeSsoHandoff } from "..
 import { createLeaveRequest, fetchPaidDaysUsedThisMonth, fetchLeaveAllowance } from "../../services/leaveService.js";
 import { insertPing } from "../../services/locationService.js";
 import { fetchSites, fetchEmployeeProfile } from "../../services/attendanceService.js";
-import { evaluateGeofence, pillState } from "../../lib/geofence.js";
+import { evaluateGeofence, pillState, resolveSite } from "../../lib/geofence.js";
 import AttendanceHistory from "./AttendanceHistory.jsx";
 import PolicyList from "./PolicyList.jsx";
 import { notifyAttendance, notifyLeaveRequest } from "../../services/whatsappService.js";
@@ -419,6 +419,7 @@ export default function AttendancePortal() {
   const [leaveDone, setLeaveDone]   = useState(null);    // { days, paidDays, unpaidDays }
   const [sites, setSites]           = useState([]);      // the 47-site pick-list
   const [siteId, setSiteId]         = useState("");      // which site I'm at
+  const pickedByHand = useRef(false);                     // the person changed the site themselves
 
   // Live clock
   useEffect(() => {
@@ -439,6 +440,19 @@ export default function AttendancePortal() {
       .catch(() => { setLocErr("Location access denied. Allow location and try again."); setLocLoading(false); });
   }, []);
 
+  // Where the phone is, by the same rule the server uses (lib/geofence.js).
+  const pickedSite = sites.find((s) => s.id === siteId) || null;
+  const where = location && sites.length
+    ? resolveSite(location.lat, location.lng, location.accuracy, pickedSite, sites)
+    : null;
+
+  // People work at different sites on different days. When the phone is at a
+  // company site, choose that site for them, unless they chose one by hand.
+  useEffect(() => {
+    if (pickedByHand.current || !where || !where.moved || !where.site) return;
+    setSiteId(where.site.id);
+  }, [siteId, where?.moved, where?.site?.id]);   // eslint-disable-line react-hooks/exhaustive-deps
+
   // Load today's records
   const loadTodayRecords = useCallback(async (emp) => {
     if (!supabase || !emp) return;
@@ -454,6 +468,7 @@ export default function AttendancePortal() {
   }, []);
 
   const handleLogin = (emp) => {
+    pickedByHand.current = false;
     setEmployee(emp);
     fetchLocation();
     loadTodayRecords(emp);
@@ -552,9 +567,9 @@ export default function AttendancePortal() {
   // Writes directly to the table; the geofence check is client-side, so the row
   // is always flagged location_verified=false for admin review.
   const directInsertFallback = async (ts, selfieUrl) => {
-    const geo = employee.track_location && location
-      ? evaluateGeofence(location.lat, location.lng, location.accuracy, geofences)
-      : null;
+    // Same rule as the server: at the chosen site, at another company site, or at none.
+    const here = resolveSite(location?.lat, location?.lng, location?.accuracy, pickedSite, sites);
+    const punchSite = here.site || pickedSite;
 
     let status = "present";
     if (nextAction === "check_in") {
@@ -565,8 +580,8 @@ export default function AttendancePortal() {
     const record = {
       employee_id: employee.id,
       type:        nextAction,
-      site_ref:    siteId || null,
-      site_name:   sites.find((s) => s.id === siteId)?.name ?? null,
+      site_ref:    punchSite?.id ?? null,
+      site_name:   punchSite?.name ?? null,
       recorded_at: ts.toISOString(),
       latitude:    location?.lat ?? null,
       longitude:   location?.lng ?? null,
@@ -574,16 +589,23 @@ export default function AttendancePortal() {
       address:     location?.address ?? null,
       selfie_url:  selfieUrl,
       status,
-      // site comes from what the employee picked (above); the geofence result is
-      // only ever advisory here because this path evaluates it client-side.
-      site_match: geo ? (geo.decision === "inside" ? "ok" : "mismatch") : "no_gps",
+      // The site is where the phone is, else what the employee picked. This path
+      // checks it in the browser, so the row is still marked for HR to look at.
+      site_match: here.match,
+      site_distance_m: here.distance,
       location_verified: false,   // a client-side check is never "verified"
       source: "portal",
     };
+    if (here.moved && pickedSite && punchSite) {
+      record.admin_notes = `Chose "${pickedSite.name}"; the phone was at "${punchSite.name}", so it is saved there.`;
+    }
 
     const { error: dbErr } = await supabase.from("attendance").insert(record);
     if (dbErr) throw new Error("Failed to save attendance. Please try again.");
-    return { location_verified: record.location_verified };
+    return {
+      location_verified: record.location_verified,
+      note: "Saved without the server check. Recorded and flagged for review.",
+    };
   };
 
   const handleSubmit = async () => {
@@ -640,7 +662,10 @@ export default function AttendancePortal() {
       setSubmitted({
         type: nextAction,
         time: ts,
-        note: result?.location_verified === false ? "Location unconfirmed — recorded and flagged for review." : null,
+        // The server says in one line what happened with the place (older server: no line).
+        note: result?.note
+          ?? (result?.location_verified === false ? "Location unconfirmed. Recorded and flagged for review." : null),
+        flagged: result?.location_verified === false,
       });
       setSelfie(null);
       await loadTodayRecords(employee);
@@ -663,7 +688,11 @@ export default function AttendancePortal() {
           <h2>{submitted.type === "check_in" ? "Checked In!" : "Checked Out!"}</h2>
           <p className="ap-success-time">{fmtTime(submitted.time)}</p>
           {location && <p className="ap-success-addr">{location.address}</p>}
-          {submitted.note && <p className="ap-success-addr" style={{ color: "#b45309" }}>⚠️ {submitted.note}</p>}
+          {submitted.note && (
+            <p className="ap-success-addr" style={{ color: submitted.flagged ? "#b45309" : "#15803d" }}>
+              {submitted.flagged ? "⚠️" : "📍"} {submitted.note}
+            </p>
+          )}
           <button className="ap-btn-primary" style={{ marginTop: 24 }} onClick={() => setSubmitted(null)}>
             Done
           </button>
@@ -765,6 +794,24 @@ export default function AttendancePortal() {
   // ── MAIN ATTENDANCE SCREEN ──
   const allDone = checkedInAt && checkedOutAt;
 
+  // One line under the site picker: what the phone's location says, before the punch.
+  const GREEN = "#15803d", AMBER = "#b45309";
+  let siteNote = null;
+  if (locLoading) siteNote = null;
+  else if (!location) {
+    siteNote = { color: AMBER, retry: true, text: "Your phone gave no location, so this punch will be flagged. Turn location on, then" };
+  } else if (where && siteId) {
+    if (where.match === "ok" && !where.moved) {
+      siteNote = { color: GREEN, text: "Your phone is at this site." };
+    } else if (where.match === "ok" && where.moved) {
+      siteNote = { color: AMBER, text: `Your phone is at ${where.site.name}. The punch will be saved there.` };
+    } else if (where.match === "mismatch") {
+      siteNote = { color: AMBER, retry: true, text: "Your phone is not at any company site. The punch will be saved and flagged." };
+    } else if (where.match === "weak") {
+      siteNote = { color: AMBER, retry: true, text: "Your phone's location is too vague to confirm the site. Step outside, then" };
+    }
+  }
+
   return (
     <div className="ap-shell">
       {/* Header */}
@@ -815,10 +862,20 @@ export default function AttendancePortal() {
           <label className="ap-label req">
             Site / Office <span className="ap-hi">(साइट कार्यालय का नाम)</span>
           </label>
-          <select className="ap-input" value={siteId} onChange={(e) => setSiteId(e.target.value)}>
+          <select
+            className="ap-input"
+            value={siteId}
+            onChange={(e) => { pickedByHand.current = true; setSiteId(e.target.value); }}
+          >
             <option value="">Choose where you are…</option>
             {sites.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
           </select>
+          {siteNote && (
+            <div className="ap-site-note" style={{ color: siteNote.color }}>
+              {siteNote.text}
+              {siteNote.retry && <button className="ap-link" onClick={fetchLocation}>Check again</button>}
+            </div>
+          )}
         </div>
       )}
 

@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
-import { fetchTodayBoard, istDate } from "../../services/attendanceService.js";
+import { fetchTodayBoard, fetchDayPunchPlaces, istDate } from "../../services/attendanceService.js";
 import { fetchDayLocations } from "../../services/locationService.js";
 import AttendanceHistory from "../attendance/AttendanceHistory.jsx";
 import { useApp } from "../../context/AppContext.jsx";
@@ -68,9 +68,12 @@ function lastPunchText(r, date) {
 }
 
 // ── Location, shown on every row ────────────────────────────────────────────
-// Today: where the person was last seen (the Hub and the chat send it while they
-// are open on the phone, and every attendance punch sends it). A past date: the
-// last place recorded on that day.
+// Two things, one under the other:
+//   Marked in / Marked out  where the phone was when the person marked attendance
+//   Last seen               today: where the person was last seen (the Hub and the
+//                           chat send it while they are open on the phone, and every
+//                           attendance punch sends it). A past date: the last place
+//                           recorded on that day.
 const LOC_COLOR = { site: "#16a34a", outside: "#b45309", off: "#dc2626" };
 const IST = { timeZone: "Asia/Kolkata" };
 const dayAndTime = (iso) => new Date(iso).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hour12: true, ...IST });
@@ -92,6 +95,28 @@ function locText(l, date, isToday) {
   return `${locName(l)}${last} · ${locWhen(l.seen_at, date, isToday)}`;
 }
 
+const metres = (m) => (m >= 1000 ? `${(m / 1000).toFixed(1)} km` : `${Math.round(m)} m`);
+/** Where a punch was made, in a few words, coloured by how far it can be trusted. */
+function punchPlace(p) {
+  if (!p) return null;
+  const site = p.site_name || "the site";
+  let text, color = LOC_COLOR.site;
+  if (p.site_match === "no_gps" || p.latitude == null) { text = "No location given"; color = LOC_COLOR.off; }
+  else if (p.site_match === "mismatch") { text = `Away from ${site}${p.site_distance_m != null ? ` (${metres(p.site_distance_m)})` : ""}`; color = LOC_COLOR.outside; }
+  else if (p.site_match === "weak") { text = `${site}, location too vague to confirm`; color = LOC_COLOR.outside; }
+  else if (p.site_match === "no_coords") { text = `${site}, no map pin for this site yet`; color = "#5a5048"; }
+  else text = p.site_name || "Location recorded";
+  return { text, color, map: p.latitude != null ? `https://maps.google.com/?q=${p.latitude},${p.longitude}` : null, address: p.address || "" };
+}
+/** The last location is the attendance punch itself: nothing has come in since. */
+function sameAsPunch(loc, punch) {
+  if (!loc || !punch || loc.source === "hub") return null;
+  const near = (p) => p && Math.abs(new Date(loc.seen_at).getTime() - new Date(p.recorded_at).getTime()) <= 120000;
+  return near(punch.out) ? "check-out" : near(punch.in) ? "check-in" : null;
+}
+/** One plain line for the search box and the download: where attendance was marked. */
+const punchText = (p) => punchPlace(p)?.text || "";
+
 // On a wide screen the location, the times and the status sit in fixed columns, so they
 // line up down the list. On a phone each one takes the room it needs and wraps.
 const WIDE = "(min-width: 1000px)";
@@ -106,32 +131,67 @@ function useWide() {
   return wide;
 }
 
-function LocationCell({ loc, date, isToday, wide }) {
-  const box = wide ? { flex: "0 0 280px", minWidth: 0 } : { flex: "0 1 250px", minWidth: 150 };
-  if (!loc) {
+const locLine = { display: "grid", gridTemplateColumns: "66px minmax(0, 1fr)", columnGap: 6, alignItems: "baseline" };
+const locTag  = { fontSize: 9.5, fontWeight: 800, textTransform: "uppercase", letterSpacing: "0.3px", color: "#b0a898", whiteSpace: "nowrap" };
+const noNav   = (e) => e.stopPropagation();   // a tap on the map link must not open the person
+
+function Place({ text, color, map, title }) {
+  return (
+    <div style={{ fontWeight: 700, color, overflowWrap: "anywhere" }}>
+      {map ? (
+        <a href={map} target="_blank" rel="noreferrer" title={title || "Open in Google Maps"} onClick={noNav} onKeyDown={noNav}
+          style={{ color, textDecoration: "none" }}>📍 {text}</a>
+      ) : <>📍 {text}</>}
+    </div>
+  );
+}
+
+function LocationCell({ loc, punch, date, isToday, wide }) {
+  const box = wide ? { flex: "0 0 310px", minWidth: 0 } : { flex: "1 1 260px", minWidth: 0 };
+  const inAt = punchPlace(punch?.in), outAt = punchPlace(punch?.out);
+  if (!loc && !inAt && !outAt) {
     return <div style={{ ...box, fontSize: 11.5, color: "#b0a898" }}>{isToday ? "No location yet" : "No location that day"}</div>;
   }
-  const color = LOC_COLOR[loc.state];
-  const fresh = isToday && loc.state !== "off" && Date.now() - new Date(loc.seen_at).getTime() <= 15 * 60000;
-  const map = loc.place ? `https://maps.google.com/?q=${loc.place.latitude},${loc.place.longitude}` : null;
+  const same = sameAsPunch(loc, punch);
+  const color = loc ? LOC_COLOR[loc.state] : null;
+  const fresh = loc && isToday && loc.state !== "off" && Date.now() - new Date(loc.seen_at).getTime() <= 15 * 60000;
+  const map = loc?.place ? `https://maps.google.com/?q=${loc.place.latitude},${loc.place.longitude}` : null;
   return (
-    <div style={{ ...box, fontSize: 12 }}>
-      <div style={{ fontWeight: 700, color, overflowWrap: "anywhere" }}>
-        {map ? (
-          <a href={map} target="_blank" rel="noreferrer" title="Open in Google Maps" onClick={(e) => e.stopPropagation()}
-            onKeyDown={(e) => e.stopPropagation()} style={{ color, textDecoration: "none" }}>📍 {locName(loc)}</a>
-        ) : <>📍 {locName(loc)}</>}
-      </div>
-      <div style={{ fontSize: 11, color: "#8a7e72", marginTop: 2 }}>
-        {fresh && <span style={{ color: "#16a34a", fontWeight: 700 }}>● </span>}
-        {locWhen(loc.seen_at, date, isToday)} · {loc.source === "hub" ? "Hub / chat" : "attendance"}
-        {loc.accuracy != null ? ` · ±${Math.round(loc.accuracy)} m` : ""}
-      </div>
-      {loc.state === "off" && loc.place && (
-        <div style={{ fontSize: 11, color: "#8a7e72" }}>
-          last place: {loc.place.site_name === "Outside" ? "outside all sites" : loc.place.site_name}, {locWhen(loc.place.captured_at, date, false)}
+    <div style={{ ...box, fontSize: 12, display: "grid", rowGap: 4 }}>
+      {inAt && (
+        <div style={locLine} data-loc="in">
+          <span style={locTag}>Marked in</span>
+          <Place text={inAt.text} color={inAt.color} map={inAt.map} title={inAt.address} />
         </div>
       )}
+      {outAt && (
+        <div style={locLine} data-loc="out">
+          <span style={locTag}>Marked out</span>
+          <Place text={outAt.text} color={outAt.color} map={outAt.map} title={outAt.address} />
+        </div>
+      )}
+      <div style={locLine} data-loc="last">
+        <span style={locTag}>{isToday ? "Last seen" : "Last that day"}</span>
+        {!loc ? (
+          <div style={{ fontSize: 11.5, color: "#b0a898" }}>{isToday ? "No location yet" : "No location that day"}</div>
+        ) : same ? (
+          <div style={{ fontSize: 11.5, color: "#8a7e72" }}>Nothing newer than the {same}</div>
+        ) : (
+          <div style={{ minWidth: 0 }}>
+            <Place text={locName(loc)} color={color} map={map} />
+            <div style={{ fontSize: 11, color: "#8a7e72", marginTop: 1 }}>
+              {fresh && <span style={{ color: "#16a34a", fontWeight: 700 }}>● </span>}
+              {locWhen(loc.seen_at, date, isToday)} · {loc.source === "hub" ? "Hub / chat" : "attendance"}
+              {loc.accuracy != null ? ` · ±${Math.round(loc.accuracy)} m` : ""}
+            </div>
+            {loc.state === "off" && loc.place && (
+              <div style={{ fontSize: 11, color: "#8a7e72" }}>
+                last place: {loc.place.site_name === "Outside" ? "outside all sites" : loc.place.site_name}, {locWhen(loc.place.captured_at, date, false)}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -152,7 +212,7 @@ function PersonDrawer({ person, onClose }) {
   );
 }
 
-function PersonRow({ r, date, onOpen, loc, isToday, wide }) {
+function PersonRow({ r, date, onOpen, loc, punch, isToday, wide }) {
   const base = STATE_META[r.state] || STATE_META.not_in;
   const meta = r.off_reason === "holiday" ? { ...base, label: "Holiday" } : base;
   const sub = [r.employee_code, r.designation, r.site_name, r.phone].filter(Boolean).join(" · ");
@@ -183,8 +243,8 @@ function PersonRow({ r, date, onOpen, loc, isToday, wide }) {
           {sub || "—"}{leave ? ` · ${leave}` : ""}
         </div>
       </div>
-      <LocationCell loc={loc} date={date} isToday={isToday} wide={wide} />
-      <div style={{ textAlign: "right", fontSize: 12, color: "#5a5048", ...(wide ? { flex: "0 0 320px" } : { whiteSpace: "nowrap" }) }}>
+      <LocationCell loc={loc} punch={punch} date={date} isToday={isToday} wide={wide} />
+      <div style={{ textAlign: "right", fontSize: 12, color: "#5a5048", ...(wide ? { flex: "0 0 300px" } : { whiteSpace: "nowrap" }) }}>
         {r.punched ? (
           <>{hhmm(r.in_at)} → {r.out_at ? hhmm(r.out_at) : <span style={{ color: "#b45309" }}>—</span>}</>
         ) : r.state === "not_in" ? (
@@ -203,7 +263,7 @@ function PersonRow({ r, date, onOpen, loc, isToday, wide }) {
   );
 }
 
-function Section({ title, hint, rows, date, onOpen, locs, isToday }) {
+function Section({ title, hint, rows, date, onOpen, locs, places, isToday }) {
   const wide = useWide();
   if (!rows.length) return null;
   return (
@@ -214,7 +274,7 @@ function Section({ title, hint, rows, date, onOpen, locs, isToday }) {
         </div>
         {hint && <div style={{ fontSize: 11.5, color: "#b0a898", marginTop: 3 }}>{hint}</div>}
       </div>
-      {rows.map((r) => <PersonRow key={r.subject_id} r={r} date={date} onOpen={onOpen} loc={locs.get(r.subject_id)} isToday={isToday} wide={wide} />)}
+      {rows.map((r) => <PersonRow key={r.subject_id} r={r} date={date} onOpen={onOpen} loc={locs.get(r.subject_id)} punch={places.get(r.subject_id)} isToday={isToday} wide={wide} />)}
     </div>
   );
 }
@@ -235,6 +295,7 @@ export default function TodayAttendance() {
   const [backTo] = useState(() => attendanceFocus?.back || "dashboard");
   const [board, setBoard] = useState(null);
   const [locs, setLocs] = useState({ date: "", map: new Map() });   // each person's location for the date on screen
+  const [places, setPlaces] = useState({ date: "", map: new Map() });   // where each person marked attendance that day
   const [loading, setLoading] = useState(true);
   const [person, setPerson] = useState(null);
   const [search, setSearch] = useState("");
@@ -250,6 +311,9 @@ export default function TodayAttendance() {
     fetchDayLocations(date, { isToday: date === istDate() })
       .then((map) => setLocs({ date, map }))
       .catch(() => setLocs({ date, map: new Map() }));
+    fetchDayPunchPlaces(date)
+      .then((map) => setPlaces({ date, map }))
+      .catch(() => setPlaces({ date, map: new Map() }));
     try { setBoard(await fetchTodayBoard(date)); }
     catch { setBoard(null); showToast("Could not load the attendance board."); }
     finally { setLoading(false); }
@@ -267,6 +331,8 @@ export default function TodayAttendance() {
   // A location belongs to the date it was loaded for; while another date loads, show none.
   const locMap = locs.date === date ? locs.map : EMPTY;
   const locOf = (r) => locMap.get(r.subject_id);
+  const placeMap = places.date === date ? places.map : EMPTY;
+  const placeOf = (r) => placeMap.get(r.subject_id);
 
   // What is on screen: the board's groups, narrowed by the chosen card and then
   // by the search box. The download gives exactly these rows.
@@ -275,13 +341,13 @@ export default function TodayAttendance() {
     if (!g) return null;
     const v = VIEWS[view];
     const q = search.trim().toLowerCase();
-    const hit = (r) => !q || [r.full_name, r.employee_code, r.phone, r.designation, r.site_name, locText(locOf(r), date, date === istDate())]
+    const hit = (r) => !q || [r.full_name, r.employee_code, r.phone, r.designation, r.site_name, locText(locOf(r), date, date === istDate()), punchText(placeOf(r)?.in), punchText(placeOf(r)?.out)]
       .some((x) => String(x || "").toLowerCase().includes(q));
     return Object.fromEntries(Object.entries(g).map(([k, rows]) => [
       k,
       v.keys && !v.keys.includes(k) ? [] : rows.filter((r) => (!v.only || v.only(r)) && hit(r)),
     ]));
-  }, [board, search, view, locs, date]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [board, search, view, locs, places, date]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Back to where this page was opened from. Going back to the Attendance page
   // takes the date along, so it reopens on the day that was being looked at.
@@ -324,13 +390,15 @@ export default function TodayAttendance() {
   const ORDER = ["not_in", "in", "done", "on_leave", "off", "exempt", "removed"];
 
   const exportCSV = () => {
-    const out = [["Employee ID", "Name", "Designation", "Phone", "Status", "Late", "In", "Out", "Site", "Last attendance", isToday ? "Location (last seen)" : "Location (last that day)", "Map"]];
+    const out = [["Employee ID", "Name", "Designation", "Phone", "Status", "Late", "In", "Out", "Site", "Last attendance", "Marked in at", "Marked in map", "Marked out at", "Marked out map", isToday ? "Location (last seen)" : "Location (last that day)", "Map"]];
     for (const r of ORDER.flatMap((k) => groups[k])) {
       out.push([
         r.employee_code, r.full_name, r.designation, r.phone,
         (STATE_META[r.state] || STATE_META.not_in).label + (r.removed ? " (removed since)" : ""),
         r.late ? "late" : "", r.in_at ? hhmm(r.in_at) : "", r.out_at ? hhmm(r.out_at) : "",
         r.site_name, r.last_punch_date,
+        punchText(placeOf(r)?.in), punchPlace(placeOf(r)?.in)?.map || "",
+        punchText(placeOf(r)?.out), punchPlace(placeOf(r)?.out)?.map || "",
         locText(locOf(r), date, isToday),
         locOf(r)?.place ? `https://maps.google.com/?q=${locOf(r).place.latitude},${locOf(r).place.longitude}` : "",
       ]);
@@ -346,7 +414,7 @@ export default function TodayAttendance() {
       {back}
       <div className="page-title">Daily Attendance</div>
       <div className="page-sub">
-        Everyone on the master list, and whether they checked in{isToday ? " today" : " on this date"}. Each row also shows where the person {isToday ? "was last seen" : "last was that day"} (tap the place to open the map). Click a number to list only those people; click a person to see their full record.
+        Everyone on the master list, and whether they checked in{isToday ? " today" : " on this date"}. Each row also shows where the person marked attendance and where they {isToday ? "were last seen" : "last were that day"} (tap a place to open the map). Click a number to list only those people; click a person to see their full record.
         {c && (
           <>
             {" "}The master list has <strong>{c.master}</strong> active people, the same as the Hub:
@@ -406,16 +474,16 @@ export default function TodayAttendance() {
         </div>
       ) : (
         <>
-          <Section locs={locMap} isToday={isToday} title="Not checked in" date={date} onOpen={setPerson} rows={groups.not_in}
+          <Section locs={locMap} places={placeMap} isToday={isToday} title="Not checked in" date={date} onOpen={setPerson} rows={groups.not_in}
             hint="Expected to check in and has not. Most recent first; a red date means no attendance for a week or more." />
-          <Section locs={locMap} isToday={isToday} title="Still checked in" date={date} onOpen={setPerson} rows={groups.in}
+          <Section locs={locMap} places={placeMap} isToday={isToday} title="Still checked in" date={date} onOpen={setPerson} rows={groups.in}
             hint="Checked in, no check-out yet." />
-          <Section locs={locMap} isToday={isToday} title="Checked out" date={date} onOpen={setPerson} rows={groups.done} />
-          <Section locs={locMap} isToday={isToday} title="On leave" date={date} onOpen={setPerson} rows={groups.on_leave} />
-          <Section locs={locMap} isToday={isToday} title="Week off / holiday" date={date} onOpen={setPerson} rows={groups.off} />
-          <Section locs={locMap} isToday={isToday} title="Do not mark attendance" date={date} onOpen={setPerson} rows={groups.exempt}
+          <Section locs={locMap} places={placeMap} isToday={isToday} title="Checked out" date={date} onOpen={setPerson} rows={groups.done} />
+          <Section locs={locMap} places={placeMap} isToday={isToday} title="On leave" date={date} onOpen={setPerson} rows={groups.on_leave} />
+          <Section locs={locMap} places={placeMap} isToday={isToday} title="Week off / holiday" date={date} onOpen={setPerson} rows={groups.off} />
+          <Section locs={locMap} places={placeMap} isToday={isToday} title="Do not mark attendance" date={date} onOpen={setPerson} rows={groups.exempt}
             hint="On the master list, but not expected to check in: directors, shared office logins, second logins. Change this in Employees → HR Settings." />
-          <Section locs={locMap} isToday={isToday} title="Checked in that day, removed since" date={date} onOpen={setPerson} rows={groups.removed}
+          <Section locs={locMap} places={placeMap} isToday={isToday} title="Checked in that day, removed since" date={date} onOpen={setPerson} rows={groups.removed}
             hint="No longer on the master list. Not counted in the numbers above." />
         </>
       )}
