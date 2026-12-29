@@ -7,6 +7,9 @@ import { fetchSites, fetchEmployeeProfile } from "../../services/attendanceServi
 import { evaluateGeofence, pillState, resolveSite } from "../../lib/geofence.js";
 import AttendanceHistory from "./AttendanceHistory.jsx";
 import PolicyList from "./PolicyList.jsx";
+import DprModal from "./DprModal.jsx";
+import { fetchDprStatus } from "../../services/dprService.js";
+import { emptyDprForm, validateDprForm, dprGate } from "../../lib/dprForm.js";
 import { notifyAttendance, notifyLeaveRequest } from "../../services/whatsappService.js";
 import { notifyLeaveEmail } from "../../services/emailService.js";
 import {
@@ -419,6 +422,19 @@ export default function AttendancePortal() {
   const [leaveDone, setLeaveDone]   = useState(null);    // { days, paidDays, unpaidDays }
   const [sites, setSites]           = useState([]);      // the 47-site pick-list
   const [siteId, setSiteId]         = useState("");      // which site I'm at
+  // Daily Progress Report. `dprStatus.state` is "loading" | "error" | "ready";
+  // anything but "ready" keeps Check Out disabled — an unknown answer is never
+  // treated as "no DPR needed". The form lives here (not in the popup) so
+  // closing and reopening the popup keeps what was typed.
+  const [dprStatus, setDprStatus]   = useState({ state: "loading" });
+  const [dprForm, setDprForm]       = useState(null);
+  const [dprConfirmed, setDprConfirmed] = useState(false); // "Done" pressed with a valid form
+  const [showDpr, setShowDpr]       = useState(false);
+  // After a check-out whose reply never arrived we do not know whether it was
+  // saved. `verifying` = asking the server now; `needsVerify` = that check
+  // itself failed, so Check Out stays locked until "Check status" succeeds.
+  const [verifying, setVerifying]     = useState(false);
+  const [needsVerify, setNeedsVerify] = useState(false);
   const pickedByHand = useRef(false);                     // the person changed the site themselves
 
   // Live clock
@@ -467,11 +483,26 @@ export default function AttendancePortal() {
     setTodayRec(data || []);
   }, []);
 
+  // Ask the server whether a DPR is due today and which form applies.
+  const loadDprStatus = useCallback(async () => {
+    setDprStatus({ state: "loading" });
+    try {
+      const st = await fetchDprStatus();
+      setDprStatus({ state: "ready", enabled: st.dpr_enabled, type: st.dpr_type, submitted: st.submitted });
+      // Keep what was typed unless the administrator changed the form type.
+      setDprForm((prev) => (prev && prev.__type === st.dpr_type ? prev : { ...emptyDprForm(st.dpr_type), __type: st.dpr_type }));
+      setDprConfirmed((c) => c && !st.submitted);
+    } catch {
+      setDprStatus({ state: "error" });
+    }
+  }, []);
+
   const handleLogin = (emp) => {
     pickedByHand.current = false;
     setEmployee(emp);
     fetchLocation();
     loadTodayRecords(emp);
+    loadDprStatus();
     // The auth context only carries id/name/code — pull phone/department from the
     // employees table so attendance & leave WhatsApp notifications can reach them.
     supabase
@@ -558,6 +589,45 @@ export default function AttendancePortal() {
     ? pillState(location ? (geoNow ? geoNow.decision : "locating") : "locating")
     : null;
 
+  // DPR gate for the Check Out button (display only — the server decides).
+  const dpr = dprGate({ nextAction, status: dprStatus, confirmed: dprConfirmed, form: dprForm });
+
+  // A DPR check-out was sent but no usable answer came back (connection lost,
+  // gateway error) or the server said "already checked out". Either way the
+  // truth is on the server, so read it before saying anything or offering a
+  // retry: today's punches are the record of whether the check-out happened.
+  const verifyCheckoutOutcome = async () => {
+    setVerifying(true); setError("");
+    try {
+      const { start, end } = todayRange();
+      const { data, error: readErr } = await supabase
+        .from("attendance").select("*")
+        .eq("employee_id", employee.id)
+        .gte("recorded_at", start).lte("recorded_at", end)
+        .order("recorded_at", { ascending: true });
+      if (readErr) throw readErr;
+      const recs = data || [];
+      const last = recs[recs.length - 1];
+      setNeedsVerify(false);
+      setTodayRec(recs);
+      if (last?.type === "check_out") {
+        // It WAS saved (the report is saved in the same transaction).
+        notifyAttendance(employee, { type: "check_out", time: new Date(last.recorded_at), status: last.status, address: location?.address ?? null }).catch(() => {});
+        setSubmitted({ type: "check_out", time: new Date(last.recorded_at), note: null });
+        setSelfie(null); setDprConfirmed(false); setDprForm(null);
+        loadDprStatus();
+        return;
+      }
+      loadDprStatus();
+      setError("The attendance server did not answer. We checked your record: no check-out is saved yet. Your DPR is still filled in — tap Check Out to try again.");
+    } catch {
+      setNeedsVerify(true);
+      setError("The attendance server did not answer, and we could not confirm whether your check-out was saved. Check your internet connection, then tap “Check status”.");
+    } finally {
+      setVerifying(false);
+    }
+  };
+
   const handleSelfieCapture = (dataUrl) => {
     setSelfie(dataUrl);
     setShowCamera(false);
@@ -611,6 +681,13 @@ export default function AttendancePortal() {
   const handleSubmit = async () => {
     if (!siteId) { setError("Please choose the site or office you're at."); return; }
     if (!selfie) { setError("A photo is required — tap “Take Photo” before submitting."); return; }
+    if (dpr.unknown) { setError("Could not check whether your DPR is required. Tap Retry, then check out."); return; }
+    let dprPayload = null;
+    if (dpr.needed) {
+      const res = validateDprForm(dprStatus.type, dprForm);
+      if (!dprConfirmed || !res.ok) { setError("Please complete your DPR before checking out."); return; }
+      dprPayload = res.payload;
+    }
     setSubmitting(true); setError("");
     try {
       const ts = new Date();
@@ -631,6 +708,7 @@ export default function AttendancePortal() {
           accuracy:   location?.accuracy ?? null,
           address:    location?.address ?? null,
           selfie_url: selfieUrl,
+          ...(dprPayload ? { dpr: dprPayload } : {}),
         },
       });
 
@@ -640,8 +718,27 @@ export default function AttendancePortal() {
         // Did the function actually run and reject us (e.g. "you are 800m from
         // site")? Then it's a real business rejection — surface it and stop.
         let businessError = null;
-        try { const ctx = await fnErr.context?.json?.(); if (ctx?.error) businessError = ctx.error; } catch { /* not a JSON response */ }
-        if (businessError) throw new Error(businessError);
+        let businessCode = null;
+        try {
+          const ctx = await fnErr.context?.json?.();
+          if (ctx?.error) { businessError = ctx.error; businessCode = ctx.duplicate ? "duplicate" : (ctx.code ?? null); }
+        } catch { /* not a JSON response */ }
+        if (businessError) {
+          // "Already checked out" usually means an earlier attempt did reach the
+          // server. Reload so the screen shows the real state instead of
+          // inviting another try. A changed DPR form type needs the new form.
+          if (businessCode === "duplicate" && nextAction === "check_out" && dpr.applies) { await verifyCheckoutOutcome(); return; }
+          if (businessCode === "duplicate") loadTodayRecords(employee).catch(() => {});
+          if (businessCode === "dpr_type_mismatch" || businessCode === "dpr_required") { setDprConfirmed(false); loadDprStatus(); }
+          throw new Error(businessError);
+        }
+
+        // A check-out that carries (or may need) a DPR is never written by the
+        // direct-insert fallback: the report and the check-out must be saved
+        // together by the server. What was typed stays on screen for a retry.
+        // No answer does not mean nothing was saved — the request may have
+        // reached the server. Ask the server what it holds before any retry.
+        if (nextAction === "check_out" && dpr.applies) { await verifyCheckoutOutcome(); return; }
 
         // Otherwise the function is unreachable (not deployed yet / network).
         // Fall back to a direct insert so attendance never breaks. Geofence is
@@ -668,6 +765,7 @@ export default function AttendancePortal() {
         flagged: result?.location_verified === false,
       });
       setSelfie(null);
+      if (nextAction === "check_out") { setDprConfirmed(false); setDprForm(null); loadDprStatus(); }
       await loadTodayRecords(employee);
     } catch (e) {
       setError(e.message || "Failed to save attendance. Please try again.");
@@ -821,7 +919,7 @@ export default function AttendancePortal() {
           <div className="ap-emp-name">{employee.full_name || "Employee"}</div>
           <div className="ap-emp-meta">{employee.role || "Employee"} · {employee.employee_code}</div>
         </div>
-        <button className="ap-logout" onClick={async () => { await signOut(); setEmployee(null); setLocation(null); setGeofences([]); setTodayRec([]); setSelfie(null); setShowLeave(false); setShowPolicies(false); setLeaveDone(null); }}>
+        <button className="ap-logout" onClick={async () => { await signOut(); setEmployee(null); setLocation(null); setGeofences([]); setTodayRec([]); setSelfie(null); setDprStatus({ state: "loading" }); setDprForm(null); setDprConfirmed(false); setShowDpr(false); setNeedsVerify(false); setShowLeave(false); setShowPolicies(false); setLeaveDone(null); }}>
           Sign out
         </button>
       </div>
@@ -895,6 +993,42 @@ export default function AttendancePortal() {
         </div>
       )}
 
+      {/* Daily Progress Report — only once checked in, only when it applies */}
+      {!allDone && nextAction === "check_out" && dpr.unknown && (
+        <div className={`dpr-card ${dprStatus.state === "error" ? "warn" : ""}`}>
+          <div className="dpr-card-body">
+            <div className="dpr-card-title">Daily Progress Report</div>
+            <div className="dpr-card-sub">
+              {dprStatus.state === "error"
+                ? "Could not check if your DPR is required. Check-out stays locked until this loads."
+                : "Checking if your DPR is required…"}
+            </div>
+          </div>
+          {dprStatus.state === "error" && (
+            <button className="dpr-card-btn" onClick={loadDprStatus}>Retry</button>
+          )}
+        </div>
+      )}
+      {!allDone && dpr.needed && (
+        <div className={`dpr-card ${dpr.complete ? "done" : ""}`}>
+          <div className="dpr-card-body">
+            <div className="dpr-card-title">
+              {dprStatus.type === "office" ? "Office DPR" : "Site DPR"}
+            </div>
+            <div className="dpr-card-sub">
+              {dpr.complete ? "✓ DPR completed" : "Required before check-out"}
+            </div>
+          </div>
+          <button
+            className={`dpr-card-btn ${dpr.complete ? "ghost" : ""}`}
+            onClick={() => setShowDpr(true)}
+            disabled={submitting}
+          >
+            {dpr.complete ? "Edit" : "DPR"}
+          </button>
+        </div>
+      )}
+
       {/* Selfie section */}
       {!allDone && (
         <div className="ap-selfie-section">
@@ -912,7 +1046,14 @@ export default function AttendancePortal() {
       )}
 
       {/* Error */}
-      {error && <div className="ap-error">{error}</div>}
+      {error && (
+        <div className="ap-error">
+          {error}
+          {needsVerify && !verifying && (
+            <> <button className="ap-link" onClick={verifyCheckoutOutcome}>Check status</button></>
+          )}
+        </div>
+      )}
 
       {/* Action button */}
       {allDone ? (
@@ -921,17 +1062,42 @@ export default function AttendancePortal() {
         </div>
       ) : (
         <button
-          className={`ap-btn-action ${nextAction === "check_in" ? "checkin" : "checkout"}`}
+          className={`ap-btn-action ${
+            nextAction === "check_in" ? "checkin"
+              // DPR employees: grey until DPR + photo + site are ready, then green.
+              : dpr.applies ? ((dpr.blocked || !siteId || !selfie || locLoading || needsVerify || verifying) ? "dpr-wait" : "dpr-ready")
+              : "checkout"}`}
           onClick={handleSubmit}
-          disabled={submitting || locLoading || !siteId || !selfie}
-          title={!siteId ? "Choose your site first" : !selfie ? "Take a photo first" : ""}
+          disabled={submitting || verifying || needsVerify || locLoading || !siteId || !selfie || dpr.blocked}
+          title={!siteId ? "Choose your site first" : dpr.unknown ? "Waiting for your DPR status" : dpr.blocked ? "Complete your DPR first" : !selfie ? "Take a photo first" : ""}
         >
-          {submitting
+          {verifying
+            ? <><span className="ap-spinner" /> Checking your record…</>
+            : submitting
             ? <><span className="ap-spinner" /> Saving…</>
             : nextAction === "check_in"
               ? "✅ Check In"
               : "🏁 Check Out"}
         </button>
+      )}
+
+      {!allDone && nextAction === "check_out" && dpr.applies && !submitting && !verifying && !needsVerify && (dpr.blocked || !selfie || !siteId) && (
+        <div className="dpr-hint">
+          {dpr.unknown ? "Check-out unlocks once your DPR status loads."
+            : dpr.blocked ? "Complete your DPR to unlock Check Out."
+            : !siteId ? "Choose your site to unlock Check Out."
+            : "Take a photo to unlock Check Out."}
+        </div>
+      )}
+
+      {showDpr && dpr.needed && dprForm && (
+        <DprModal
+          type={dprStatus.type}
+          form={dprForm}
+          onChange={(f) => setDprForm({ ...f, __type: dprStatus.type })}
+          onDone={() => { setDprConfirmed(true); setShowDpr(false); setError(""); }}
+          onClose={() => setShowDpr(false)}
+        />
       )}
 
       {/* My Attendance — read-only view of the employee's own record */}

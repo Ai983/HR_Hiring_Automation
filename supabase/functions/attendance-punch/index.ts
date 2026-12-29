@@ -53,7 +53,7 @@ Deno.serve(async (req) => {
     const anonKey = Deno.env.get("SUPABASE_ANON_KEY")!;
 
     const body = await req.json();
-    const { type, latitude, longitude, accuracy, address, selfie_url, site_id } = body ?? {};
+    const { type, latitude, longitude, accuracy, address, selfie_url, site_id, dpr } = body ?? {};
     if (type !== "check_in" && type !== "check_out") {
       return json({ error: "type must be check_in or check_out." }, 400);
     }
@@ -192,8 +192,58 @@ Deno.serve(async (req) => {
       record.admin_notes = `Chose "${pickedSite.name}"; the phone was at "${punchSite.name}", so it is saved there.`;
     }
 
-    const { error: insErr } = await supabase.from("attendance").insert(record);
-    if (insErr) return json({ error: "Failed to save attendance.", details: insErr.message }, 500);
+    if (type === "check_out") {
+      // Check-out goes through hr.dpr_checkout(): it decides on the server
+      // whether this employee owes a Daily Progress Report, validates it, and
+      // saves the report and the attendance row in ONE transaction — so there is
+      // never a report without a check-out or a check-out without its report.
+      // It stamps the time itself; `recorded_at` above is not sent.
+      const { error: rpcErr } = await supabase.rpc("dpr_checkout", {
+        p_employee_id: emp.id,
+        p_attendance: {
+          site_ref: record.site_ref,
+          site_name: record.site_name,
+          site_match: record.site_match,
+          site_distance_m: record.site_distance_m,
+          site_id: record.site_id,
+          location_verified: record.location_verified,
+          latitude: record.latitude,
+          longitude: record.longitude,
+          accuracy: record.accuracy,
+          address: record.address,
+          selfie_url: record.selfie_url,
+          // set above when the phone was at another company site than the one chosen
+          admin_notes: record.admin_notes ?? null,
+        },
+        p_dpr: dpr && typeof dpr === "object" ? dpr : null,
+      });
+      let coErr = rpcErr;
+      // If the function does not exist (SQL not applied yet, or rolled back),
+      // save the check-out the way it was saved before DPR. This cannot skip a
+      // required report: where the module is installed, the trigger on
+      // hr.attendance refuses this insert for a DPR-enabled employee.
+      // Any other failure stays a failure.
+      if (rpcErr?.code === "PGRST202" || rpcErr?.code === "42883") {
+        const { error: insErr } = await supabase.from("attendance").insert(record);
+        coErr = insErr;
+      }
+      if (coErr) {
+        // hr.dpr_checkout raises P0001 with a machine code in `details` and a
+        // sentence written for the employee in `message`.
+        const code = coErr.code === "P0001" ? (coErr.details ?? "") : "";
+        const statusByCode: Record<string, number> = {
+          duplicate: 409, no_check_in: 409, employee_inactive: 403,
+          dpr_required: 400, dpr_invalid: 400, dpr_type_mismatch: 400, site_invalid: 400,
+        };
+        if (statusByCode[code]) {
+          return json({ error: coErr.message, code, duplicate: code === "duplicate" }, statusByCode[code]);
+        }
+        return json({ error: "Failed to save attendance.", details: coErr.message }, 500);
+      }
+    } else {
+      const { error: insErr } = await supabase.from("attendance").insert(record);
+      if (insErr) return json({ error: "Failed to save attendance.", details: insErr.message }, 500);
+    }
 
     // Also drop a location point so the punch shows on Live / Team Map / Timeline.
     if (latitude != null && longitude != null) {

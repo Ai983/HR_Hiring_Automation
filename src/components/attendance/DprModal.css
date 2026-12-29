@@ -1,0 +1,76 @@
+/* DPR popup + the DPR card on the attendance screen. Scoped with dpr- so it
+   cannot touch the existing ap- styles. Bottom sheet on a phone, centred
+   dialog on a wider screen. */
+.dpr-overlay{
+  position:fixed;inset:0;z-index:1000;background:rgba(26,22,18,0.55);
+  display:flex;align-items:flex-end;justify-content:center;
+}
+.dpr-sheet{
+  background:#fff;width:100%;max-width:520px;max-height:92vh;max-height:92dvh;
+  border-radius:18px 18px 0 0;display:flex;flex-direction:column;
+  box-shadow:0 -8px 40px rgba(0,0,0,0.25);
+  padding-bottom:env(safe-area-inset-bottom,0);
+}
+@media (min-width:600px){
+  .dpr-overlay{align-items:center;padding:20px;}
+  .dpr-sheet{border-radius:18px;max-height:88vh;}
+}
+.dpr-head{
+  display:flex;align-items:flex-start;justify-content:space-between;gap:12px;
+  padding:18px 18px 12px;border-bottom:1px solid #efe9df;
+}
+.dpr-title{font-family:'Fraunces',serif;font-size:20px;font-weight:700;color:#1a1612;}
+.dpr-sub{font-size:12px;color:#8a8070;margin-top:2px;}
+.dpr-x{
+  border:none;background:#f3eee6;color:#5a5048;border-radius:50%;
+  width:34px;height:34px;font-size:14px;cursor:pointer;flex-shrink:0;
+}
+.dpr-body{padding:6px 18px 14px;overflow-y:auto;-webkit-overflow-scrolling:touch;flex:1;}
+.dpr-section{
+  font-size:11px;font-weight:800;letter-spacing:0.08em;text-transform:uppercase;
+  color:#c97a2a;margin:16px 0 8px;
+}
+.dpr-two{display:grid;grid-template-columns:1fr 1fr;gap:12px;}
+.dpr-field{display:flex;flex-direction:column;gap:6px;margin-bottom:12px;min-width:0;}
+.dpr-field .ap-input{width:100%;box-sizing:border-box;font-size:16px;} /* 16px: no zoom on iOS focus */
+.dpr-field textarea.ap-input{min-height:72px;}
+.ap-input.dpr-invalid{border-color:#dc2626;background:#fff7f7;}
+.dpr-err{font-size:12px;color:#dc2626;}
+.dpr-summary{margin:0 18px 10px;}
+.dpr-foot{
+  display:flex;gap:10px;padding:12px 18px 16px;border-top:1px solid #efe9df;background:#fff;
+  border-radius:0 0 18px 18px;
+}
+.dpr-btn-close{
+  flex:1;background:#f3eee6;border:none;border-radius:11px;padding:14px;
+  font-family:'Nunito',sans-serif;font-weight:700;font-size:15px;color:#5a5048;cursor:pointer;
+}
+.dpr-btn-done{flex:2;}
+
+/* ── DPR card on the main attendance screen ── */
+.dpr-card{
+  background:#fff;border:1.5px solid #e0d9cf;border-radius:14px;padding:14px 16px;margin-bottom:12px;
+  display:flex;align-items:center;gap:12px;
+}
+.dpr-card.done{border-color:rgba(34,197,94,0.45);background:rgba(34,197,94,0.06);}
+.dpr-card.warn{border-color:#fecaca;background:#fff7f7;}
+.dpr-card-body{flex:1;min-width:0;}
+.dpr-card-title{font-weight:800;font-size:14px;color:#1a1612;}
+.dpr-card-sub{font-size:12px;color:#8a8070;margin-top:2px;}
+.dpr-card.done .dpr-card-sub{color:#16a34a;font-weight:700;}
+.dpr-card.warn .dpr-card-sub{color:#dc2626;}
+.dpr-card-btn{
+  border:none;border-radius:10px;padding:10px 16px;cursor:pointer;flex-shrink:0;
+  font-family:'Nunito',sans-serif;font-weight:800;font-size:14px;
+  background:linear-gradient(135deg,#e8a24a,#c97a2a);color:#1a1612;
+}
+.dpr-card-btn.ghost{background:#f3eee6;color:#5a5048;}
+.dpr-card-btn:disabled{opacity:0.6;cursor:not-allowed;}
+
+/* Check Out for a DPR-required employee: grey until everything is ready,
+   green once it is. Employees without DPR keep the existing amber button. */
+.ap-btn-action.dpr-wait{background:#cfc9bf;color:#fff;}
+.ap-btn-action.dpr-wait:disabled{opacity:1;}
+.ap-btn-action.dpr-ready{background:linear-gradient(135deg,#22c55e,#16a34a);color:#fff;}
+.ap-btn-action.dpr-ready:hover:not(:disabled){box-shadow:0 8px 24px rgba(34,197,94,0.35);transform:translateY(-2px);}
+.dpr-hint{font-size:12px;color:#8a8070;text-align:center;margin-top:8px;}

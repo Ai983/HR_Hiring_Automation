@@ -87,3 +87,26 @@ select relname, relrowsecurity from pg_class
 where relnamespace = 'hr'::regnamespace and relkind = 'r'
 order by relrowsecurity, relname;
 ```
+
+## DPR module — `20261229120000_hr_dpr_module.sql` (**not yet applied** as of 2026-12-29)
+
+Daily Progress Report tied to attendance check-out. Adds `hr.dpr_settings`, `hr.dpr_incharge_sites`,
+`hr.dpr_reports`, the service-role-only `hr.dpr_checkout()` (saves the report and the check-out row in
+one transaction), `hr.dpr_my_status()`, and the `attendance_dpr_guard` trigger on `hr.attendance`
+that refuses a check-out for a DPR-enabled employee with no report that day. Nothing existing is
+altered apart from that one new trigger. `anon` is revoked at grant level; signed-in users get
+SELECT only, through RLS; no table has a write policy.
+
+Apply on the **live** server (see `LIVE-SERVER.md`), in this order:
+
+1. `supabase/migrations/20261229120000_hr_dpr_module.sql` (this repo)
+2. `Hagerstone-Hub/supabase/sql/dpr_hub.sql` (the `public.dpr_*` functions the Hub pages call)
+3. `NOTIFY pgrst, 'reload schema';`
+4. add the authorised login ids to `module_security.admins`; it starts empty, so until then nobody
+   can administer DPR (or ESI)
+5. copy `supabase/functions/attendance-punch/index.ts` to the server and restart functions
+6. only then deploy the two frontends
+
+Rollback: `supabase/dpr-rollback.sql` (read its header first). It refuses to delete data unless told
+to. The portal and `attendance-punch` of this release treat a missing DPR function as "DPR not
+installed", so check-out keeps working whether code or SQL is rolled back first.
