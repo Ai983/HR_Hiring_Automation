@@ -1,53 +1,27 @@
 // ─────────────────────────────────────────────────────────────────────────────
-// WHATSAPP NOTIFICATIONS (PlumbLine in-house gateway)
+// WHATSAPP NOTIFICATIONS (PlumbLine in-house gateway, via the Hub function)
 // Sends automated WhatsApp messages for attendance check-in/out and leave
-// requests via the self-hosted PlumbLine gateway (Maytapi-compatible API, CORS
-// enabled). Config comes from Vite env with a safe committed fallback so the
-// build always works; override via VITE_WA_GATEWAY_* in .env when needed.
+// requests. The browser never talks to the gateway: it calls the Hub edge
+// function `hr-wa-notify` with the employee id + message, and the function looks
+// up the number and holds the gateway key (it used to sit in this file, public).
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { LEAVE_TYPES, APPROVERS } from "../leaveConfig.js";
-
-const env = (typeof import.meta !== "undefined" && import.meta.env) || {};
-
-// PlumbLine gateway. SESSION_ID = the connected WhatsApp session ("phoneId");
-// the "product" path segment is accepted but ignored by the gateway.
-const GATEWAY_URL = (env.VITE_WA_GATEWAY_URL || "https://wa.hagerstone.com").replace(/\/+$/, "");
-const GATEWAY_KEY = env.VITE_WA_GATEWAY_KEY || "dbd7cee5c62d54e2738b9e4c1485b91c0c02d40f4946a025f1cca6a8e17abdfd";
-const SESSION_ID  = env.VITE_WA_SESSION_ID || "hagerstone-biz";
-
-const API_URL = `${GATEWAY_URL}/maytapi/hagerstone/${SESSION_ID}/sendMessage`;
-
-// Normalise an Indian mobile number to the gateway's "91XXXXXXXXXX" form.
-// Accepts "+91 98…", "098…", "98…", "9198…" etc. Returns null when unusable.
-function normalizeNumber(raw) {
-  if (!raw) return null;
-  let d = String(raw).replace(/\D/g, "");
-  if (!d) return null;
-  if (d.length === 10) d = "91" + d;          // bare 10-digit mobile
-  else if (d.length === 11 && d.startsWith("0")) d = "91" + d.slice(1);
-  else if (d.length === 12 && d.startsWith("91")) { /* already correct */ }
-  else if (d.length === 13 && d.startsWith("91")) d = d.slice(0, 12); // stray digit
-  if (d.length !== 12 || !d.startsWith("91")) return null;
-  return d;
-}
+import { supabase } from "../supabaseClient.js";
 
 // Low-level send. Never throws — notifications must never break the core flow.
-// Returns { success, error?, msgId? }.
-export async function sendWhatsApp(number, message) {
-  const to = normalizeNumber(number);
-  if (!to) return { success: false, error: `invalid number: ${number}` };
+// Returns { success, error?, msgId? }. The server allows a normal employee to
+// notify only themselves; HR admins may notify any active employee.
+export async function sendWhatsApp(employeeId, message) {
+  if (!employeeId) return { success: false, error: "no employee id" };
+  if (!supabase) return { success: false, error: "not connected" };
   try {
-    const res = await fetch(API_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-maytapi-key": GATEWAY_KEY },
-      body: JSON.stringify({ to_number: to, type: "text", message }),
+    const { data, error } = await supabase.functions.invoke("hr-wa-notify", {
+      body: { employee_id: employeeId, message },
     });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok || body?.success === false) {
-      return { success: false, error: body?.message || `HTTP ${res.status}` };
-    }
-    return { success: true, msgId: body?.data?.msgId };
+    if (error) return { success: false, error: error.message || String(error) };
+    if (!data?.success) return { success: false, error: data?.error || "send failed" };
+    return { success: true, msgId: data.msgId };
   } catch (e) {
     return { success: false, error: e?.message || String(e) };
   }
@@ -96,7 +70,7 @@ export async function notifyAttendance(employee, { type, time, status, address }
     `${statusLine}\n\n` +
     `— Hagerstone HR`;
 
-  return sendWhatsApp(employee.phone, message);
+  return sendWhatsApp(employee.id, message);
 }
 
 // ─── LEAVE ───────────────────────────────────────────────────────────────────
@@ -131,7 +105,7 @@ export async function notifyLeaveRequest(employee, req) {
     `— Hagerstone HR`;
 
   const tasks = [];
-  if (employee?.phone) tasks.push(sendWhatsApp(employee.phone, employeeMsg));
+  if (employee?.phone) tasks.push(sendWhatsApp(employee.id, employeeMsg));
 
   const results = await Promise.all(tasks);
   return results;
@@ -169,5 +143,5 @@ export async function notifyLeaveDecision(employee, req, { status, admin_notes, 
     (note ? `🗒️ Note: ${note}\n` : "") +
     `\n— Hagerstone HR`;
 
-  return sendWhatsApp(employee.phone, message);
+  return sendWhatsApp(req.employee_id, message);
 }
